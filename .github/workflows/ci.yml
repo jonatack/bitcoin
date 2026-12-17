@@ -511,7 +511,7 @@ jobs:
 
       - name: Run functional tests
         env:
-          TEST_RUNNER_EXTRA: "--timeout-factor=${{ env.TEST_RUNNER_TIMEOUT_FACTOR }} ${{ case(github.event_name == 'pull_request', '', '--extended') }}"
+          TEST_RUNNER_EXTRA: "--previous-releases --timeout-factor=${{ env.TEST_RUNNER_TIMEOUT_FACTOR }} ${{ case(github.event_name == 'pull_request', '', '--extended') }}"
         run: python3 .github/ci-macos-cross.py run_functional_tests
 
   ci-matrix:
