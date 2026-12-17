@@ -103,14 +103,13 @@ class PeerTxRelayer(P2PTxInvStore):
         """Check that the node does not immediately respond to this message with any of getdata,
         inv, tx. The node may respond later.
         """
-        prev_lastmessage = self.last_message.copy()
+        msgtypes = ("getdata", "inv", "tx")
+        with p2p_lock:
+            prev_counts = {m: self.message_count.get(m, 0) for m in msgtypes}
         self.send_and_ping(message)
-        after_lastmessage = self.last_message.copy()
-        for msgtype in ["getdata", "inv", "tx"]:
-            if msgtype not in prev_lastmessage:
-                assert msgtype not in after_lastmessage
-            else:
-                assert_equal(prev_lastmessage[msgtype], after_lastmessage[msgtype])
+        with p2p_lock:
+            after_counts = {m: self.message_count.get(m, 0) for m in msgtypes}
+        assert_equal(prev_counts, after_counts)
 
     def assert_never_requested(self, txhash):
         """Check that the node has never sent us a getdata for this hash (int type)"""
