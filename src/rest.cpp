@@ -239,8 +239,12 @@ static bool rest_headers(const std::any& context,
         return RESTERR(req, HTTP_BAD_REQUEST, "Invalid hash: " + hashStr);
     }
 
+    struct HeaderInfo {
+        const CBlockIndex* pindex;
+        unsigned int n_tx;
+    };
     const CBlockIndex* tip = nullptr;
-    std::vector<const CBlockIndex*> headers;
+    std::vector<HeaderInfo> headers;
     headers.reserve(*parsed_count);
     ChainstateManager* maybe_chainman = GetChainman(context, req);
     if (!maybe_chainman) return false;
@@ -251,7 +255,7 @@ static bool rest_headers(const std::any& context,
         tip = active_chain.Tip();
         const CBlockIndex* pindex{chainman.m_blockman.LookupBlockIndex(*hash)};
         while (pindex != nullptr && active_chain.Contains(*pindex)) {
-            headers.push_back(pindex);
+            headers.push_back({pindex, pindex->nTx});
             if (headers.size() == *parsed_count) {
                 break;
             }
@@ -262,8 +266,8 @@ static bool rest_headers(const std::any& context,
     switch (rf) {
     case RESTResponseFormat::BINARY: {
         DataStream ssHeader{};
-        for (const CBlockIndex *pindex : headers) {
-            ssHeader << pindex->GetBlockHeader();
+        for (const HeaderInfo& header : headers) {
+            ssHeader << header.pindex->GetBlockHeader();
         }
 
         // Do not cache because chain extensions and reorgs can affect the response.
@@ -275,8 +279,8 @@ static bool rest_headers(const std::any& context,
 
     case RESTResponseFormat::HEX: {
         DataStream ssHeader{};
-        for (const CBlockIndex *pindex : headers) {
-            ssHeader << pindex->GetBlockHeader();
+        for (const HeaderInfo& header : headers) {
+            ssHeader << header.pindex->GetBlockHeader();
         }
 
         std::string strHex = HexStr(ssHeader) + "\n";
@@ -287,8 +291,8 @@ static bool rest_headers(const std::any& context,
     }
     case RESTResponseFormat::JSON: {
         UniValue jsonHeaders(UniValue::VARR);
-        for (const CBlockIndex *pindex : headers) {
-            jsonHeaders.push_back(blockheaderToJSON(*tip, *pindex, chainman.GetConsensus().powLimit));
+        for (const HeaderInfo& header : headers) {
+            jsonHeaders.push_back(blockheaderToJSON(*tip, *header.pindex, chainman.GetConsensus().powLimit, header.n_tx));
         }
         std::string strJSON = jsonHeaders.write() + "\n";
         req->WriteHeader("Cache-Control", REST_CACHE_NO_STORE);
