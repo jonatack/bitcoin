@@ -400,7 +400,7 @@ jobs:
   macos-cross-arm64:
     name: 'macOS-cross to arm64'
     needs: record-frozen-commit
-    runs-on: ${{ github.repository == 'bitcoin/bitcoin' && 'warp-ubuntu-latest-x64-4x' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'bitcoin-v/bitcoin' && 'warp-ubuntu-latest-x64-4x' || 'ubuntu-latest' }}
     if: *PULL_FILTER
     timeout-minutes: 120
 
@@ -420,15 +420,15 @@ jobs:
         id: restore-cache
         uses: ./.github/actions/cache/restore
         with:
-          provider: ${{ github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha' }}
+          provider: ${{ github.repository == 'bitcoin-v/bitcoin' && 'warp' || 'gha' }}
 
       - name: Configure Docker
         uses: ./.github/actions/configure-docker
         with:
-          provider: ${{ github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha' }}
+          provider: ${{ github.repository == 'bitcoin-v/bitcoin' && 'warp' || 'gha' }}
 
       - name: Clear unnecessary files
-        if: ${{ github.repository != 'bitcoin/bitcoin' }} # Only needed on GHA runners
+        if: ${{ github.repository != 'bitcoin-v/bitcoin' }} # Only needed on GHA runners
         uses: ./.github/actions/clear-files
 
       - name: CI script
@@ -437,7 +437,7 @@ jobs:
       - name: Save caches
         uses: ./.github/actions/cache/save
         with:
-          provider: ${{ github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha' }}
+          provider: ${{ github.repository == 'bitcoin-v/bitcoin' && 'warp' || 'gha' }}
 
       - name: Archive macOS arm64 binaries
         run: |
@@ -461,7 +461,7 @@ jobs:
   macos-cross-arm64-native:
     name: 'macOS arm64, test cross-built'
     needs: [macos-cross-arm64, record-frozen-commit]
-    runs-on: ${{ github.repository == 'bitcoin/bitcoin' && 'warp-macos-26-arm64-6x' || 'macos-26' }}
+    runs-on: ${{ github.repository == 'bitcoin-v/bitcoin' && 'warp-macos-26-arm64-6x' || 'macos-26' }}
     timeout-minutes: 120
 
     env:
