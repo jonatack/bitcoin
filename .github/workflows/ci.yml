@@ -493,7 +493,7 @@ jobs:
           path: ${{ env.PREVIOUS_RELEASES_DIR }}
           key: ${{ github.job }}-previous-releases-${{ hashFiles('test/get_previous_releases.py') }}
           restore-keys: ${{ github.job }}-previous-releases-
-          provider: ${{ github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha' }}
+          provider: ${{ github.repository == 'bitcoin-v/bitcoin' && 'warp' || 'gha' }}
 
       - name: Prepare macOS test environment
         run: python3 .github/ci-macos-cross.py prepare_tests
@@ -504,7 +504,7 @@ jobs:
         with:
           path: ${{ env.PREVIOUS_RELEASES_DIR }}
           key: ${{ github.job }}-previous-releases-${{ hashFiles('test/get_previous_releases.py') }}
-          provider: ${{ github.repository == 'bitcoin/bitcoin' && 'warp' || 'gha' }}
+          provider: ${{ github.repository == 'bitcoin-v/bitcoin' && 'warp' || 'gha' }}
 
       - name: Run unit tests
         run: python3 .github/ci-macos-cross.py run_unit_tests
