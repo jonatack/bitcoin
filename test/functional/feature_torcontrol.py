@@ -331,13 +331,25 @@ class TorControlTest(BitcoinTestFramework):
         mock_tor.stop()
 
     def test_connect_failure_warning(self):
-        self.log.info("Test that failing to connect to an explicitly set -torcontrol is logged as a warning")
+        self.log.info("Test that failing to connect to an explicitly set -torcontrol warns once and downgrades retries to debug")
         port = self.next_port()
-        with self.nodes[0].assert_debug_log([
-            f"connect() to 127.0.0.1:{port} failed",
-            f"[warning] Error connecting to Tor control port 127.0.0.1:{port}",
-        ], timeout=10):
-            self.restart_node(0, extra_args=[f"-torcontrol=127.0.0.1:{port}", "-listenonion=1"])
+        # Comment out the framework's default listenonion=0 so -torcontrol alone enables tor_control_configured.
+        self.nodes[0].replace_in_config([("listenonion=0", "#listenonion=0")])
+        try:
+            with self.nodes[0].assert_debug_log(
+                expected_msgs=[
+                    f"[warning] Error connecting to Tor control port 127.0.0.1:{port}",
+                    f"[tor] Error connecting to Tor control port 127.0.0.1:{port}",
+                ],
+                unexpected_msgs=[
+                    f"connect() to 127.0.0.1:{port} failed",
+                    f"Initiating connection to Tor control port 127.0.0.1:{port} failed",
+                ],
+                timeout=10,
+            ):
+                self.restart_node(0, extra_args=[f"-torcontrol=127.0.0.1:{port}", "-debugexclude=net"])
+        finally:
+            self.nodes[0].replace_in_config([("#listenonion=0", "listenonion=0")])
 
     def test_lost_service(self):
         self.log.info("Test that losing an active onion service is logged")

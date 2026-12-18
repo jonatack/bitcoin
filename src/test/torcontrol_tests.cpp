@@ -3,9 +3,19 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or https://opensource.org/license/mit.
 
+#include <logging.h>
+#include <netbase.h>
+#include <test/util/setup_common.h>
+#include <torcontrol.h>
+#include <util/sock.h>
+#include <util/threadinterrupt.h>
+
 #include <boost/test/unit_test.hpp>
 
+#include <functional>
+#include <list>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -197,6 +207,57 @@ BOOST_AUTO_TEST_CASE(util_ParseTorReplyMapping)
     CheckParseTorReplyMapping("MORE  ARGS", {});
     CheckParseTorReplyMapping("EVEN more=ARGS", {});
     CheckParseTorReplyMapping("EVEN+more ARGS", {});
+}
+
+BOOST_FIXTURE_TEST_CASE(connect_failure_logging, BasicTestingSetup)
+{
+    std::string logs;
+    struct TestEnvGuard {
+        const decltype(CreateSock) create_sock_orig{CreateSock};
+        const BCLog::Level prev_log_level{LogInstance().LogLevel()};
+        const bool prev_tor_enabled{LogInstance().WillLogCategory(BCLog::TOR)};
+        std::list<std::function<void(const std::string&)>>::iterator log_conn;
+        explicit TestEnvGuard(std::string& out)
+            : log_conn{LogInstance().PushBackCallback([&out](const std::string& s) { out += s; })}
+        {
+            CreateSock = [](int, int, int) { return std::unique_ptr<Sock>{}; };
+            LogInstance().SetLogLevel(BCLog::Level::Debug);
+        }
+        TestEnvGuard(const TestEnvGuard&) = delete;
+        TestEnvGuard& operator=(const TestEnvGuard&) = delete;
+        ~TestEnvGuard()
+        {
+            LogInstance().DeleteCallback(log_conn);
+            CreateSock = create_sock_orig;
+            LogInstance().SetLogLevel(prev_log_level);
+            if (prev_tor_enabled) {
+                LogInstance().EnableCategory(BCLog::TOR);
+            } else {
+                LogInstance().DisableCategory(BCLog::TOR);
+            }
+        }
+    } guard{logs};
+
+    CThreadInterrupt interrupt;
+    TorControlConnection conn{interrupt};
+    const std::string target{"127.0.0.1:9051"};
+
+    // Only test the unconfigured branch here (the configured branch uses
+    // LogWarnThenDebug's process-global static latch and is covered in
+    // feature_torcontrol.py in an isolated bitcoind process).
+
+    // Default logging (BCLog::TOR disabled): unconfigured Tor control logs nothing.
+    LogInstance().DisableCategory(BCLog::TOR);
+    BOOST_CHECK(!conn.Connect(target, /*tor_control_configured=*/false));
+    BOOST_CHECK(logs.find("Error connecting to Tor control port") == std::string::npos);
+    BOOST_CHECK(logs.find("[warning]") == std::string::npos);
+
+    // With BCLog::TOR enabled: unconfigured Tor control logs at debug level only.
+    LogInstance().EnableCategory(BCLog::TOR);
+    logs.clear();
+    BOOST_CHECK(!conn.Connect(target, /*tor_control_configured=*/false));
+    BOOST_CHECK(logs.find("[tor] Error connecting to Tor control port " + target) != std::string::npos);
+    BOOST_CHECK(logs.find("[warning]") == std::string::npos);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
