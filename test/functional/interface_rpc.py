@@ -152,6 +152,11 @@ class RPCInterfaceTest(BitcoinTestFramework):
         self.log.info("Testing JSON-RPC 2.0 batch with notifications...")
         self.test_batch_request(lambda idx: BatchOptions(version=2, notification=idx < 2))
 
+        self.log.info("Testing JSON-RPC 2.0 batch of ALL notifications...")
+        # Skip the malformed request (index 4) so every element is a valid
+        # notification and the batch returns HTTP 204 with no content.
+        self.test_batch_request(lambda idx: BatchOptions(version=2, notification=True) if idx != 4 else None)
+
         self.log.info("Testing JSON-RPC 2.0 batch of requests without ids...")
         # The request with no method (index 4) is invalid, so it is not a
         # notification, and gets an error reply with "id": null.
