@@ -22,12 +22,13 @@ const CAmount high_fee{CENT/10}; // 100_000 ṩ
 
 static inline CTransactionRef make_tx(const std::vector<COutPoint>& inputs, size_t num_outputs)
 {
+    // The actual input and output values of these transactions don't really
+    // matter, since all accounting will use the entries' cached fees.
     CMutableTransaction tx;
+    tx.vin.reserve(inputs.size());
     for (const auto& input : inputs) {
         tx.vin.emplace_back(input);
     }
-    // The actual input and output values of these transactions don't really
-    // matter, since all accounting will use the entries' cached fees.
     tx.vout.assign(num_outputs, CTxOut{COIN, CScript{} << OP_11 << OP_EQUAL});
     return MakeTransactionRef(tx);
 }
