@@ -298,7 +298,7 @@ class RESTTest(BitcoinTestFramework):
 
         # Compare with normal RPC block response
         rpc_block_json = self.nodes[0].getblock(bb_hash)
-        for key in ['hash', 'confirmations', 'height', 'version', 'merkleroot', 'time', 'nonce', 'bits', 'target', 'difficulty', 'chainwork', 'previousblockhash']:
+        for key in ['hash', 'confirmations', 'height', 'version', 'merkleroot', 'time', 'nonce', 'bits', 'target', 'difficulty', 'chainwork', 'nTx', 'previousblockhash']:
             assert_equal(json_obj[0][key], rpc_block_json[key])
 
         # See if we can get 5 headers in one response
@@ -395,6 +395,7 @@ class RESTTest(BitcoinTestFramework):
 
         # Check if the 3 tx show up in the new block
         json_obj = self.test_rest_request(f"/block/{newblockhash[0]}")
+        assert_equal(json_obj['nTx'], 4)
         non_coinbase_txs = {tx['txid'] for tx in json_obj['tx']
                             if 'coinbase' not in tx['vin'][0]}
         assert_equal(non_coinbase_txs, set(txs))
@@ -412,6 +413,10 @@ class RESTTest(BitcoinTestFramework):
         json_obj = self.test_rest_request(f"/block/notxdetails/{newblockhash[0]}")
         for tx in txs:
             assert tx in json_obj['tx']
+
+        # Check nTx across a multi-header response spanning a coinbase-only block and the 4-tx block
+        headers_json = self.test_rest_request(f"/headers/{json_obj['previousblockhash']}", query_params={"count": 2})
+        assert_equal([header['nTx'] for header in headers_json], [1, 4])
 
         self.log.info("Test the /chaininfo URI")
 

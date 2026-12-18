@@ -193,7 +193,7 @@ static const CBlockIndex* ParseHashOrHeight(const UniValue& param, ChainstateMan
     }
 }
 
-UniValue blockheaderToJSON(const CBlockIndex& tip, const CBlockIndex& blockindex, const uint256 pow_limit)
+UniValue blockheaderToJSON(const CBlockIndex& tip, const CBlockIndex& blockindex, const uint256 pow_limit, const size_t n_tx)
 {
     // Serialize passed information without accessing chain state of the active chain!
     AssertLockNotHeld(cs_main); // For performance reasons
@@ -214,7 +214,7 @@ UniValue blockheaderToJSON(const CBlockIndex& tip, const CBlockIndex& blockindex
     result.pushKV("target", GetTarget(blockindex, pow_limit).GetHex());
     result.pushKV("difficulty", GetDifficulty(blockindex));
     result.pushKV("chainwork", blockindex.nChainWork.GetHex());
-    result.pushKV("nTx", WITH_LOCK(cs_main, return blockindex.nTx));
+    result.pushKV("nTx", n_tx);
 
     if (blockindex.pprev)
         result.pushKV("previousblockhash", blockindex.pprev->GetBlockHash().GetHex());
@@ -243,7 +243,7 @@ UniValue coinbaseTxToJSON(const CTransaction& coinbase_tx)
 
 UniValue blockToJSON(BlockManager& blockman, const CBlock& block, const CBlockIndex& tip, const CBlockIndex& blockindex, TxVerbosity verbosity, const uint256 pow_limit)
 {
-    UniValue result = blockheaderToJSON(tip, blockindex, pow_limit);
+    UniValue result = blockheaderToJSON(tip, blockindex, pow_limit, block.vtx.size());
 
     result.pushKV("strippedsize", ::GetSerializeSize(TX_NO_WITNESS(block)));
     result.pushKV("size", ::GetSerializeSize(TX_WITH_WITNESS(block)));
@@ -678,15 +678,16 @@ static RPCMethod getblockheader()
 
     const CBlockIndex* pblockindex;
     const CBlockIndex* tip;
+    unsigned int n_tx;
     ChainstateManager& chainman = EnsureAnyChainman(request.context);
     {
         LOCK(cs_main);
         pblockindex = chainman.m_blockman.LookupBlockIndex(hash);
+        if (!pblockindex) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Block not found");
+        }
         tip = chainman.ActiveChain().Tip();
-    }
-
-    if (!pblockindex) {
-        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Block not found");
+        n_tx = pblockindex->nTx;
     }
 
     if (!fVerbose)
@@ -697,7 +698,7 @@ static RPCMethod getblockheader()
         return strHex;
     }
 
-    return blockheaderToJSON(*tip, *pblockindex, chainman.GetConsensus().powLimit);
+    return blockheaderToJSON(*tip, *pblockindex, chainman.GetConsensus().powLimit, n_tx);
 },
     };
 }
@@ -1905,21 +1906,20 @@ static RPCMethod getchaintxstats()
     const CBlockIndex& past_block{*CHECK_NONFATAL(pindex->GetAncestor(pindex->nHeight - blockcount))};
     const int64_t nTimeDiff{pindex->GetMedianTimePast() - past_block.GetMedianTimePast()};
 
+    const auto [tx_count, past_tx_count] = WITH_LOCK(cs_main, return std::pair(pindex->m_chain_tx_count, past_block.m_chain_tx_count));
+
     UniValue ret(UniValue::VOBJ);
     ret.pushKV("time", pindex->nTime);
-
-    LOCK(cs_main);
-
-    if (pindex->m_chain_tx_count) {
-        ret.pushKV("txcount", pindex->m_chain_tx_count);
+    if (tx_count) {
+        ret.pushKV("txcount", tx_count);
     }
     ret.pushKV("window_final_block_hash", pindex->GetBlockHash().GetHex());
     ret.pushKV("window_final_block_height", pindex->nHeight);
     ret.pushKV("window_block_count", blockcount);
     if (blockcount > 0) {
         ret.pushKV("window_interval", nTimeDiff);
-        if (pindex->m_chain_tx_count != 0 && past_block.m_chain_tx_count != 0) {
-            const auto window_tx_count = pindex->m_chain_tx_count - past_block.m_chain_tx_count;
+        if (tx_count != 0 && past_tx_count != 0) {
+            const auto window_tx_count = tx_count - past_tx_count;
             ret.pushKV("window_tx_count", window_tx_count);
             if (nTimeDiff > 0) {
                 ret.pushKV("txrate", double(window_tx_count) / nTimeDiff);

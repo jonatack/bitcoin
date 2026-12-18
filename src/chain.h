@@ -211,7 +211,11 @@ public:
      * Note that this will be true for the snapshot base block, if one is loaded, since its m_chain_tx_count value will have
      * been set manually based on the related AssumeutxoData entry.
      */
-    bool HaveNumChainTxs() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main) { return m_chain_tx_count != 0; }
+    bool HaveNumChainTxs() const EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        AssertLockHeld(::cs_main);
+        return m_chain_tx_count != 0;
+    }
 
     NodeSeconds Time() const
     {
