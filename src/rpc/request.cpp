@@ -34,9 +34,9 @@
  * If the server receives a request with the JSON-RPC 2.0 marker `{"jsonrpc": "2.0"}`
  * then Bitcoin will respond with a strictly specified response.
  * It will only return an HTTP error code if an actual HTTP error is encountered
- * such as the endpoint is not found (404) or the request is not formatted correctly (500).
- * Otherwise the HTTP code is always OK (200) and RPC errors will be included in the
- * response body.
+ * such as the endpoint is not found (404) or the request body is not valid JSON (500).
+ * Otherwise the HTTP code is OK (200) with RPC errors included in the response body,
+ * or No Content (204) for valid notifications.
  *
  * 2.0 spec: https://www.jsonrpc.org/specification
  *
@@ -210,6 +210,12 @@ std::vector<UniValue> JSONRPCProcessBatchReply(const UniValue& in)
 
 void JSONRPCRequest::parse(const UniValue& valRequest)
 {
+    // Reset parsed fields before any validation that may throw so a reused
+    // JSONRPCRequest cannot retain stale state from a previous parse().
+    id = UniValue::VNULL;
+    m_json_version = JSONRPCVersion::V1_LEGACY;
+    m_notification = false;
+
     // Parse request
     if (!valRequest.isObject())
         throw JSONRPCError(RPC_INVALID_REQUEST, "Invalid Request object");
@@ -223,7 +229,6 @@ void JSONRPCRequest::parse(const UniValue& valRequest)
     }
 
     // Check for JSON-RPC 2.0 (default 1.1)
-    m_json_version = JSONRPCVersion::V1_LEGACY;
     const UniValue& jsonrpc_version = request.find_value("jsonrpc");
     if (!jsonrpc_version.isNull()) {
         if (!jsonrpc_version.isStr()) {
