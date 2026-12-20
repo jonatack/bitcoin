@@ -86,7 +86,8 @@ public:
     //! dispatchers like the wallet's replace it with their own.
     std::any context;
     JSONRPCVersion m_json_version = JSONRPCVersion::V1_LEGACY;
-    //! Set at the end of a successful parse() of a JSON-RPC 2.0 request without an "id" member.
+    //! Reset on parse() entry; set at the end of a successful parse() of a
+    //! JSON-RPC 2.0 request without an "id" member.
     bool m_notification{false};
 
     void parse(const UniValue& valRequest);
