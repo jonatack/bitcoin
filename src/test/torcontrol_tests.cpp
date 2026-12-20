@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 
@@ -215,6 +216,8 @@ BOOST_FIXTURE_TEST_CASE(connect_failure_logging, BasicTestingSetup)
     struct TestEnvGuard {
         const decltype(CreateSock) create_sock_orig{CreateSock};
         const BCLog::Level prev_log_level{LogInstance().LogLevel()};
+        const std::unordered_map<BCLog::LogFlags, BCLog::Level> prev_cat_levels{LogInstance().CategoryLevels()};
+        const bool prev_always_print_category_level{LogInstance().m_always_print_category_level};
         const bool prev_tor_enabled{LogInstance().WillLogCategory(BCLog::TOR)};
         std::list<std::function<void(const std::string&)>>::iterator log_conn;
         explicit TestEnvGuard(std::string& out)
@@ -222,6 +225,8 @@ BOOST_FIXTURE_TEST_CASE(connect_failure_logging, BasicTestingSetup)
         {
             CreateSock = [](int, int, int) { return std::unique_ptr<Sock>{}; };
             LogInstance().SetLogLevel(BCLog::Level::Debug);
+            LogInstance().SetCategoryLogLevel({});
+            LogInstance().m_always_print_category_level = false;
         }
         TestEnvGuard(const TestEnvGuard&) = delete;
         TestEnvGuard& operator=(const TestEnvGuard&) = delete;
@@ -230,6 +235,8 @@ BOOST_FIXTURE_TEST_CASE(connect_failure_logging, BasicTestingSetup)
             LogInstance().DeleteCallback(log_conn);
             CreateSock = create_sock_orig;
             LogInstance().SetLogLevel(prev_log_level);
+            LogInstance().SetCategoryLogLevel(prev_cat_levels);
+            LogInstance().m_always_print_category_level = prev_always_print_category_level;
             if (prev_tor_enabled) {
                 LogInstance().EnableCategory(BCLog::TOR);
             } else {
