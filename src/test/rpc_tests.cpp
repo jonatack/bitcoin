@@ -7,6 +7,8 @@
 #include <node/context.h>
 #include <rpc/blockchain.h>
 #include <rpc/client.h>
+#include <rpc/protocol.h>
+#include <rpc/request.h>
 #include <rpc/server.h>
 #include <rpc/util.h>
 #include <test/util/common.h>
@@ -16,7 +18,11 @@
 #include <util/time.h>
 
 #include <any>
+#include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include <boost/test/unit_test.hpp>
 
@@ -678,6 +684,129 @@ BOOST_AUTO_TEST_CASE(rpc_arg_helper)
         };
     CheckRpc(params, UniValue{JSON(R"([5, "hello", null, null, null, null, null])")}, check_positional);
     CheckRpc(params, UniValue{JSON(R"([5, "hello", 4, "test", true, 1.23, "world"])")}, check_positional);
+}
+
+BOOST_AUTO_TEST_CASE(rpc_request_parse)
+{
+    // Valid JSON-RPC 2.0 notification (no "id").
+    {
+        JSONRPCRequest req;
+        req.parse(JSON(R"({"jsonrpc":"2.0","method":"getblockcount"})"));
+        BOOST_CHECK(req.m_json_version == JSONRPCVersion::V2);
+        BOOST_CHECK(!req.id.has_value());
+        BOOST_CHECK(req.IsNotification());
+        BOOST_CHECK_EQUAL(req.strMethod, "getblockcount");
+        BOOST_CHECK(req.params.isArray() && req.params.empty());
+    }
+
+    // Valid JSON-RPC 2.0 request with explicit null "id" is not a notification.
+    {
+        JSONRPCRequest req;
+        req.parse(JSON(R"({"jsonrpc":"2.0","id":null,"method":"getblockcount"})"));
+        BOOST_CHECK(req.m_json_version == JSONRPCVersion::V2);
+        BOOST_CHECK(req.id.has_value() && req.id->isNull());
+        BOOST_CHECK(!req.IsNotification());
+    }
+
+    // Legacy 1.x requests without "id" are never notifications.
+    for (const std::string_view body : {R"({"method":"getblockcount"})", R"({"jsonrpc":"1.0","method":"getblockcount"})"}) {
+        JSONRPCRequest req;
+        req.parse(JSON(body));
+        BOOST_CHECK(req.m_json_version == JSONRPCVersion::V1_LEGACY);
+        BOOST_CHECK(!req.id.has_value());
+        BOOST_CHECK(!req.IsNotification());
+    }
+
+    // Malformed JSON-RPC 2.0 requests without "id" fail to parse and are not notifications.
+    const std::vector<std::pair<std::string_view, std::string>> malformed_v2_cases{
+        {R"({"jsonrpc":"2.0"})", R"({"code":-32600,"message":"Missing method"})"},
+        {R"({"jsonrpc":"2.0","method":1})", R"({"code":-32600,"message":"Method must be a string"})"},
+        {R"({"jsonrpc":"2.0","method":"getblockcount","params":1})", R"({"code":-32600,"message":"Params must be an array or object"})"},
+    };
+    for (const auto& [body, expected_error] : malformed_v2_cases) {
+        JSONRPCRequest req;
+        BOOST_CHECK_EXCEPTION(req.parse(JSON(body)), UniValue, HasJSON(expected_error));
+        BOOST_CHECK(req.m_json_version == JSONRPCVersion::V2);
+        BOOST_CHECK(!req.id.has_value());
+        BOOST_CHECK(!req.IsNotification());
+    }
+
+    // Malformed JSON-RPC 2.0 request with an "id" preserves the parsed id and version.
+    {
+        JSONRPCRequest req;
+        BOOST_CHECK_EXCEPTION(req.parse(JSON(R"({"jsonrpc":"2.0","id":"1","method":1})")), UniValue,
+                              HasJSON(R"({"code":-32600,"message":"Method must be a string"})"));
+        BOOST_CHECK(req.m_json_version == JSONRPCVersion::V2);
+        BOOST_CHECK(req.id.has_value() && req.id->get_str() == "1");
+        BOOST_CHECK(!req.IsNotification());
+    }
+
+    // Reusing a JSONRPCRequest resets all parsed fields before validation throws.
+    {
+        JSONRPCRequest req;
+        req.parse(JSON(R"({"jsonrpc":"2.0","method":"getblockhash","params":[0]})"));
+        BOOST_CHECK(req.IsNotification());
+        BOOST_CHECK_EQUAL(req.strMethod, "getblockhash");
+        BOOST_CHECK(req.params.isArray() && req.params.size() == 1);
+
+        BOOST_CHECK_EXCEPTION(req.parse(JSON(R"({"jsonrpc":"2.0"})")), UniValue,
+                              HasJSON(R"({"code":-32600,"message":"Missing method"})"));
+        BOOST_CHECK(req.m_json_version == JSONRPCVersion::V2);
+        BOOST_CHECK(!req.id.has_value());
+        BOOST_CHECK(!req.IsNotification());
+        BOOST_CHECK(req.strMethod.empty());
+        BOOST_CHECK(req.params.isNull());
+
+        // Non-string and unsupported "jsonrpc" values on a reused 2.0 request reset version to V1_LEGACY.
+        const std::vector<std::pair<std::string_view, std::string>> invalid_version_cases{
+            {R"({"jsonrpc":2,"method":"getblockcount"})", R"({"code":-32600,"message":"jsonrpc field must be a string"})"},
+            {R"({"jsonrpc":"3.0","method":"getblockcount"})", R"({"code":-32600,"message":"JSON-RPC version not supported"})"},
+        };
+        for (const auto& [body, expected_error] : invalid_version_cases) {
+            req.parse(JSON(R"({"jsonrpc":"2.0","id":"X","method":"getblockhash","params":[0]})"));
+            BOOST_CHECK_EXCEPTION(req.parse(JSON(body)), UniValue, HasJSON(expected_error));
+            BOOST_CHECK(req.m_json_version == JSONRPCVersion::V1_LEGACY);
+            BOOST_CHECK(!req.id.has_value());
+            BOOST_CHECK(!req.IsNotification());
+            BOOST_CHECK(req.strMethod.empty());
+            BOOST_CHECK(req.params.isNull());
+        }
+
+        req.parse(JSON(R"({"jsonrpc":"2.0","id":"X","method":"getblockhash","params":[0]})"));
+        BOOST_CHECK_EXCEPTION(req.parse(JSON(R"("not an object")")), UniValue,
+                              HasJSON(R"({"code":-32600,"message":"Invalid Request object"})"));
+        BOOST_CHECK(req.m_json_version == JSONRPCVersion::V1_LEGACY);
+        BOOST_CHECK(req.id.has_value() && req.id->isNull());
+        BOOST_CHECK(!req.IsNotification());
+        BOOST_CHECK(req.strMethod.empty());
+        BOOST_CHECK(req.params.isNull());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(rpc_reply_obj)
+{
+    const UniValue err{JSONRPCError(RPC_INVALID_REQUEST, "Missing method")};
+
+    // JSON-RPC 2.0 replies without an "id" include "id": null.
+    BOOST_CHECK_EQUAL(
+        JSONRPCReplyObj(NullUniValue, err, std::nullopt, JSONRPCVersion::V2).write(),
+        R"({"jsonrpc":"2.0","error":{"code":-32600,"message":"Missing method"},"id":null})");
+    BOOST_CHECK_EQUAL(
+        JSONRPCReplyObj(UniValue{42}, NullUniValue, std::nullopt, JSONRPCVersion::V2).write(),
+        R"({"jsonrpc":"2.0","result":42,"id":null})");
+
+    // JSON-RPC 2.0 replies with an "id" echo that id.
+    BOOST_CHECK_EQUAL(
+        JSONRPCReplyObj(NullUniValue, err, UniValue{"1"}, JSONRPCVersion::V2).write(),
+        R"({"jsonrpc":"2.0","error":{"code":-32600,"message":"Missing method"},"id":"1"})");
+
+    // Legacy 1.x replies omit "id" when absent, and include it when present (including null).
+    BOOST_CHECK_EQUAL(
+        JSONRPCReplyObj(NullUniValue, err, std::nullopt, JSONRPCVersion::V1_LEGACY).write(),
+        R"({"result":null,"error":{"code":-32600,"message":"Missing method"}})");
+    BOOST_CHECK_EQUAL(
+        JSONRPCReplyObj(NullUniValue, err, UniValue::VNULL, JSONRPCVersion::V1_LEGACY).write(),
+        R"({"result":null,"error":{"code":-32600,"message":"Missing method"},"id":null})");
 }
 
 BOOST_AUTO_TEST_SUITE_END()
