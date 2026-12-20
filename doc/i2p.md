@@ -13,12 +13,12 @@ A running I2P router (proxy) is required with the [SAM](https://i2p.net/en/docs/
 application bridge enabled. The following routers are recommended for use with Bitcoin Core:
 
 - [i2prouter (I2P Router)](https://i2p.net), the official implementation in
-  Java. The SAM bridge is not enabled by default; it must be started manually,
+  Java, minimum version 2.10.0. The SAM bridge is not enabled by default; it must be started manually,
   or configured to start automatically, in the Clients page in the
   router console (`http://127.0.0.1:7657/configclients`) or in the `clients.config` file.
 - [i2pd (I2P Daemon)](https://github.com/PurpleI2P/i2pd)
   ([documentation](https://docs.i2pd.website/en/latest)), a lighter
-  alternative in C++. It enables the SAM bridge by default.
+  alternative in C++, minimum version 2.58.0. It enables the SAM bridge by default.
 
 Note the IP address and port the SAM proxy is listening to; usually, it is
 `127.0.0.1:7656`.
@@ -124,7 +124,9 @@ You can use the `getnodeaddresses` RPC to fetch a number of I2P peers known to y
 ## Compatibility
 
 Bitcoin Core uses the [SAM v3.1](https://i2p.net/en/docs/api/samv3) protocol
-to connect to the I2P network. Any I2P router that supports it can be used.
+with leaseset encryption types 6,4 (for MLKEM-768/ECIES-X25519), which require
+the minimum I2P router versions provided above; running a more recent release is
+recommended.
 
 ## Ports in I2P and Bitcoin Core
 
