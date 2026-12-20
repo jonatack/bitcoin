@@ -116,9 +116,8 @@ class TorControlTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
 
-    def next_port(self):
-        self._port_counter = getattr(self, '_port_counter', -1) + 1
-        return p2p_port(self.num_nodes + self._port_counter)
+    def mock_tor_port(self):
+        return p2p_port(self.num_nodes)
 
     def private_key_path(self):
         return self.nodes[0].chain_path / "onion_v3_private_key"
@@ -162,7 +161,7 @@ class TorControlTest(BitcoinTestFramework):
     def test_basic(self):
         self.log.info("Test Tor control basic functionality")
 
-        mock_tor = MockTorControlServer(self.next_port())
+        mock_tor = MockTorControlServer(self.mock_tor_port())
         with self.nodes[0].assert_debug_log([f"Got tor service ID {SERVICE_ID}"], timeout=10):
             self.restart_with_mock(mock_tor)
 
@@ -192,7 +191,7 @@ class TorControlTest(BitcoinTestFramework):
     def test_partial_data(self):
         self.log.info("Test that partial Tor control responses are buffered until complete")
 
-        mock_tor = MockTorControlServer(self.next_port(), manual_mode=True)
+        mock_tor = MockTorControlServer(self.mock_tor_port(), manual_mode=True)
         self.restart_with_mock(mock_tor)
 
         # Send partial response (no \r\n on last line)
@@ -239,7 +238,7 @@ class TorControlTest(BitcoinTestFramework):
                 return super()._get_response(command)
 
         password = 'pa\\ss"word\\'
-        mock_tor = HashedPasswordServer(self.next_port(), password)
+        mock_tor = HashedPasswordServer(self.mock_tor_port(), password)
         self.restart_with_mock(mock_tor, extra_args=[f"-torpassword={password}"])
 
         self.wait_until(lambda: len(mock_tor.received_commands) >= 2, timeout=10)
@@ -260,7 +259,7 @@ class TorControlTest(BitcoinTestFramework):
                     return "512 Unrecognized option\r\n"
                 return super()._get_response(command)
 
-        mock_tor = NoPowServer(self.next_port())
+        mock_tor = NoPowServer(self.mock_tor_port())
         self.restart_with_mock(mock_tor)
 
         # Expect: PROTOCOLINFO, AUTHENTICATE, GETINFO, ADD_ONION (with PoW), ADD_ONION (without PoW)
@@ -278,7 +277,7 @@ class TorControlTest(BitcoinTestFramework):
         mock_tor.stop()
 
     def test_oversized_line(self):
-        mock_tor = MockTorControlServer(self.next_port(), manual_mode=True)
+        mock_tor = MockTorControlServer(self.mock_tor_port(), manual_mode=True)
         self.restart_with_mock(mock_tor)
 
         MAX_LINE_LENGTH = 100000
@@ -299,7 +298,7 @@ class TorControlTest(BitcoinTestFramework):
         mock_tor.stop()
 
     def test_overmany_lines(self):
-        mock_tor = MockTorControlServer(self.next_port(), manual_mode=True)
+        mock_tor = MockTorControlServer(self.mock_tor_port(), manual_mode=True)
         self.restart_with_mock(mock_tor)
 
         MAX_LINE_COUNT = 1000
@@ -320,7 +319,7 @@ class TorControlTest(BitcoinTestFramework):
     def test_reconnect_backoff(self):
         self.log.info("Test that a connection closed by Tor is re-established with backoff")
 
-        mock_tor = MockTorControlServer(self.next_port(), manual_mode=True)
+        mock_tor = MockTorControlServer(self.mock_tor_port(), manual_mode=True)
         self.restart_with_mock(mock_tor)
 
         with self.expect_disconnect(True, mock_tor):
@@ -332,7 +331,10 @@ class TorControlTest(BitcoinTestFramework):
 
     def test_connect_failure_warning(self):
         self.log.info("Test that failing to connect to an explicitly set -torcontrol warns once and downgrades retries to debug")
-        port = self.next_port()
+        # Use a dedicated unbound port distinct from self.mock_tor_port() so any late reconnect
+        # attempt from the previous subtest's node (before restart_node stops it) cannot pollute
+        # the debug-log assertions below.
+        port = p2p_port(self.num_nodes + 1)
         # Comment out the framework's default listenonion=0 so -torcontrol alone enables tor_control_configured.
         self.nodes[0].replace_in_config([("listenonion=0", "#listenonion=0")])
         try:
@@ -347,13 +349,13 @@ class TorControlTest(BitcoinTestFramework):
                 ],
                 timeout=10,
             ):
-                self.restart_node(0, extra_args=[f"-torcontrol=127.0.0.1:{port}", "-debugexclude=net"])
+                self.restart_node(0, extra_args=[f"-torcontrol=127.0.0.1:{port}", "-debug=tor", "-debugexclude=net"])
         finally:
             self.nodes[0].replace_in_config([("#listenonion=0", "listenonion=0")])
 
     def test_lost_service(self):
         self.log.info("Test that losing an active onion service is logged")
-        mock_tor = MockTorControlServer(self.next_port())
+        mock_tor = MockTorControlServer(self.mock_tor_port())
         with self.nodes[0].assert_debug_log([f"Got tor service ID {SERVICE_ID}"], timeout=10):
             self.restart_with_mock(mock_tor)
         lost_msg = f"Lost connection to Tor control port, no longer advertising service {SERVICE_ID}.onion"
@@ -368,7 +370,7 @@ class TorControlTest(BitcoinTestFramework):
     def test_invalid_service_id(self):
         invalid_service_id = "a" + SERVICE_ID[1:]
         key_path = self.private_key_path()
-        mock_tor = MockTorControlServer(self.next_port(), private_key=VALID_PRIVATE_KEY, service_id=invalid_service_id)
+        mock_tor = MockTorControlServer(self.mock_tor_port(), private_key=VALID_PRIVATE_KEY, service_id=invalid_service_id)
 
         self.log.info("Test an invalid service ID returned by ADD_ONION")
         with self.nodes[0].assert_debug_log(["ADD_ONION returned an invalid service ID"], timeout=10):
@@ -384,7 +386,7 @@ class TorControlTest(BitcoinTestFramework):
         key_path = self.private_key_path()
 
         self.log.info("Test that a valid returned private key is cached and reused")
-        tor_control_port = self.next_port()
+        tor_control_port = self.mock_tor_port()
         mock_tor = MockTorControlServer(tor_control_port, private_key=valid_private_key)
         with self.nodes[0].assert_debug_log(["Cached service private key"], timeout=10):
             self.restart_with_mock(mock_tor)
