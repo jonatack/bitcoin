@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <chain.h>
+#include <consensus/amount.h>
 #include <interfaces/mining.h>
 #include <node/mining_types.h>
 #include <primitives/block.h>
@@ -41,7 +42,8 @@ BOOST_AUTO_TEST_CASE(MiningInterface)
     std::unique_ptr<BlockTemplate> block_template;
 
     // Set node time a few minutes past the testnet4 genesis block
-    const auto template_time{3min + WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()->Time())};
+    const auto tip_time{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()->Time())};
+    const auto template_time{tip_time + 3min};
     FakeNodeClock clock{template_time};
 
     block_template = mining->createNewBlock({}, /*cooldown=*/false);
@@ -56,6 +58,12 @@ BOOST_AUTO_TEST_CASE(MiningInterface)
     auto should_be_nullptr = block_template->waitNext(wait_options);
     BOOST_REQUIRE(should_be_nullptr == nullptr);
 
+    // waitNext() must time out using the steady clock even while mocktime is frozen
+    const auto start{SteadyClock::now()};
+    should_be_nullptr = block_template->waitNext({.timeout = 10ms, .fee_threshold = 1});
+    BOOST_REQUIRE(should_be_nullptr == nullptr);
+    BOOST_CHECK(SteadyClock::now() - start >= 10ms);
+
     // This remains the case when exactly 20 minutes have gone by
     clock += 17min;
     should_be_nullptr = block_template->waitNext(wait_options);
@@ -67,6 +75,18 @@ BOOST_AUTO_TEST_CASE(MiningInterface)
     clock += 1s;
     block_template = block_template->waitNext(wait_options);
     BOOST_REQUIRE(block_template);
+    BOOST_REQUIRE_EQUAL(block_template->getBlockHeader().Time(), tip_time + 20min + 1s);
+
+    // Subsequent waitNext() calls on the returned post-20-minute template
+    // should not wake up again on the same tip without a fee increase.
+    should_be_nullptr = block_template->waitNext(wait_options);
+    BOOST_REQUIRE(should_be_nullptr == nullptr);
+
+    clock += 1s;
+    const auto post_start{SteadyClock::now()};
+    should_be_nullptr = block_template->waitNext({.timeout = 10ms, .fee_threshold = MAX_MONEY});
+    BOOST_REQUIRE(should_be_nullptr == nullptr);
+    BOOST_CHECK(SteadyClock::now() - post_start >= 10ms);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

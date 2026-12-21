@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <addresstype.h>
+#include <arith_uint256.h>
 #include <chain.h>
 #include <coins.h>
 #include <consensus/amount.h>
@@ -35,6 +36,7 @@
 #include <util/check.h>
 #include <util/feefrac.h>
 #include <util/strencodings.h>
+#include <util/time.h>
 #include <util/translation.h>
 #include <validation.h>
 #include <versionbits.h>
@@ -44,6 +46,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -962,6 +965,104 @@ BOOST_AUTO_TEST_CASE(block_template_manager)
     BOOST_CHECK(block.vtx[0]->IsCoinBase());
     BOOST_CHECK(block_template->vTxFees.empty());
     BOOST_CHECK(block_template->vTxSigOpsCost.empty());
+}
+
+BOOST_AUTO_TEST_CASE(wait_next_timeouts)
+{
+    FakeNodeClock clock;
+    auto mining{MakeMining()};
+    BOOST_REQUIRE(mining);
+
+    auto block_template{mining->createNewBlock({}, /*cooldown=*/false)};
+    BOOST_REQUIRE(block_template);
+
+    // waitNext() uses the steady clock and must time out even while mocktime is frozen.
+    const auto start{SteadyClock::now()};
+    BOOST_CHECK(block_template->waitNext({.timeout = 10ms, .fee_threshold = 1}) == nullptr);
+    BOOST_CHECK(SteadyClock::now() - start >= 10ms);
+
+    const uint256 tip_hash{block_template->getBlockHeader().hashPrevBlock};
+    for (const MillisecondsDouble invalid_timeout : {
+             MillisecondsDouble{-1.0},
+             MillisecondsDouble{-std::numeric_limits<double>::infinity()},
+             MillisecondsDouble{std::numeric_limits<double>::quiet_NaN()},
+         }) {
+        BOOST_CHECK_THROW(block_template->waitNext({.timeout = invalid_timeout}), std::runtime_error);
+        BOOST_CHECK_THROW(mining->waitTipChanged(tip_hash, invalid_timeout), std::runtime_error);
+    }
+
+    // waitTipChanged() likewise times out using the steady clock while mocktime is frozen.
+    const auto tip_wait_start{SteadyClock::now()};
+    const auto tip{mining->waitTipChanged(tip_hash, 10ms)};
+    BOOST_REQUIRE(tip.has_value());
+    BOOST_CHECK_EQUAL(tip->hash, tip_hash);
+    BOOST_CHECK(SteadyClock::now() - tip_wait_start >= 10ms);
+}
+
+BOOST_FIXTURE_TEST_CASE(wait_next_min_difficulty_boundaries, TestChain100Setup)
+{
+    const auto interval{m_node.chainman->GetConsensus().DifficultyAdjustmentInterval()};
+    const int current_height{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Height())};
+    BOOST_REQUIRE_LT(current_height, interval - 1);
+    mineBlocks(interval - 1 - current_height);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Height()), interval - 1);
+
+    auto mining{interfaces::MakeMining(m_node, /*wait_loaded=*/false)};
+    BOOST_REQUIRE(mining);
+
+    // Next block is at a difficulty-adjustment boundary (height == interval):
+    // the 20-minute minimum-difficulty rule does not apply, so waitNext() must
+    // not spuriously wake up past 20 minutes.
+    const auto retarget_tip_time{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()->Time())};
+    m_clock.set(retarget_tip_time + 3min);
+    auto block_template{mining->createNewBlock({}, /*cooldown=*/false)};
+    BOOST_REQUIRE(block_template);
+
+    m_clock += 17min + 1s;
+    BOOST_CHECK(block_template->waitNext({.timeout = 0ms, .fee_threshold = 1}) == nullptr);
+
+    // Advance one block past the retarget boundary so the next block is a
+    // regular non-retarget height.
+    mineBlocks(1);
+    const auto tip_time{WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()->Time())};
+    m_clock.set(tip_time + 3min);
+    block_template = mining->createNewBlock({}, /*cooldown=*/false);
+    BOOST_REQUIRE(block_template);
+
+    m_clock += 17min;
+    BOOST_CHECK(block_template->waitNext({.timeout = 0ms, .fee_threshold = 1}) == nullptr);
+
+    m_clock += 1s;
+    block_template = block_template->waitNext({.timeout = 0ms, .fee_threshold = 1});
+    BOOST_REQUIRE(block_template);
+    BOOST_CHECK_EQUAL(block_template->getBlockHeader().Time(), tip_time + 20min + 1s);
+
+    // Once past 20 minutes with minimum difficulty, waitNext() does not keep
+    // waking up on the same tip.
+    BOOST_CHECK(block_template->waitNext({.timeout = 0ms, .fee_threshold = 1}) == nullptr);
+    m_clock += 1s;
+    BOOST_CHECK(block_template->waitNext({.timeout = 0ms, .fee_threshold = MAX_MONEY}) == nullptr);
+
+    // If a template still carries non-minimum difficulty (even with a timestamp
+    // already rolled past 20 minutes), waitNext() still returns a minimum
+    // difficulty template once node time reaches tip_time + 20min + 1s.
+    auto& block_template_manager{*Assert(m_node.block_template_manager)};
+    auto stale_diff_tmpl{block_template_manager.CreateNewTemplate({})};
+    const uint32_t min_diff_bits{UintToArith256(m_node.chainman->GetConsensus().powLimit).GetCompact()};
+    BOOST_REQUIRE_EQUAL(stale_diff_tmpl->block.nBits, min_diff_bits);
+    stale_diff_tmpl->block.nBits = 0x1d00ffff;
+    BOOST_REQUIRE_NE(stale_diff_tmpl->block.nBits, min_diff_bits);
+
+    bool interrupt_wait{false};
+    m_clock.set(tip_time + 20min);
+    BOOST_CHECK(block_template_manager.WaitAndCreateNewBlock(
+                    *stale_diff_tmpl, {.timeout = 0ms, .fee_threshold = 1}, {}, interrupt_wait) == nullptr);
+
+    m_clock += 1s;
+    auto refreshed{block_template_manager.WaitAndCreateNewBlock(
+        *stale_diff_tmpl, {.timeout = 0ms, .fee_threshold = 1}, {}, interrupt_wait)};
+    BOOST_REQUIRE(refreshed);
+    BOOST_CHECK_EQUAL(refreshed->block.nBits, min_diff_bits);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
