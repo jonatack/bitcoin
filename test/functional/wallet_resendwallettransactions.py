@@ -33,26 +33,126 @@ class ResendWalletTransactionsTest(BitcoinTestFramework):
 
     def test_manual_rebroadcast(self):
         self.log.info("Testing manual rebroadcast")
-        self.nodes[0].createwallet("manual")
-        wallet = self.nodes[0].get_wallet_rpc("manual")
-        def_wallet = self.nodes[0].get_wallet_rpc(self.default_wallet_name)
+        node = self.nodes[0]
+        node.createwallet("manual")
+        wallet = node.get_wallet_rpc("manual")
+        def_wallet = node.get_wallet_rpc(self.default_wallet_name)
 
-        def_wallet.sendtoaddress(wallet.getnewaddress(), 1)
-        self.generate(self.nodes[0], 1, sync_fun=self.no_op)
+        # Fund manual wallet with several confirmed UTXOs.
+        for _ in range(4):
+            def_wallet.sendtoaddress(wallet.getnewaddress(), 1)
+        self.generate(node, 1, sync_fun=self.no_op)
 
+        # 1. Rebroadcast unconfirmed in-mempool received and sent transactions.
+        # Omit syncwithvalidationinterfacequeue() to exercise BlockUntilSyncedToCurrentChain().
         txid1 = def_wallet.sendtoaddress(wallet.getnewaddress(), 1)
         wtxid1 = def_wallet.gettransaction(txid1)["wtxid"]
         txid2 = wallet.sendtoaddress(def_wallet.getnewaddress(), 0.5)
         wtxid2 = wallet.gettransaction(txid2)["wtxid"]
 
-        self.nodes[0].syncwithvalidationinterfacequeue()
+        peer = node.add_p2p_connection(P2PTxInvStore())
 
-        peer = self.nodes[0].add_p2p_connection(P2PTxInvStore())
-
-        with self.nodes[0].assert_debug_log(expected_msgs=[f"Submitting wtx {txid1} to mempool and for broadcast to peers", f"Submitting wtx {txid2} to mempool and for broadcast to peers"]):
-            wallet.rebroadcastwallettx(txid1)
-            wallet.rebroadcastwallettx(txid2)
+        with node.assert_debug_log(expected_msgs=[
+            f"Submitting wtx {txid1} to mempool and for broadcast to peers",
+            f"Submitting wtx {txid2} to mempool and for broadcast to peers",
+        ]):
+            assert_equal(wallet.rebroadcastwallettx(txid1), None)
+            assert_equal(wallet.rebroadcastwallettx(txid2), None)
             peer.wait_for_broadcast([wtxid1, wtxid2])
+
+        # 2. Invalid and non-wallet txids.
+        unknown_txid = "00" * 32
+        assert_raises_rpc_error(-8, f"{unknown_txid} not in wallet", wallet.rebroadcastwallettx, unknown_txid)
+        assert_raises_rpc_error(-8, "txid must be of length 64 (not 4, for 'abcd')", wallet.rebroadcastwallettx, "abcd")
+        assert_raises_rpc_error(-8, "txid must be hexadecimal string", wallet.rebroadcastwallettx, "zz" * 32)
+
+        # 3. Coinbase transaction is ineligible.
+        cb_txid = next(tx["txid"] for tx in def_wallet.listrawtransactions(1000) if tx.get("generated"))
+        assert_raises_rpc_error(-8, f"{cb_txid} is not eligible to be broadcast, transaction is a coinbase", def_wallet.rebroadcastwallettx, cb_txid)
+
+        # 4. Confirmed transactions are ineligible immediately after a block is mined.
+        self.generate(node, 1, sync_fun=self.no_op)
+        assert_raises_rpc_error(-8, f"{txid1} is not eligible to be broadcast, transaction is confirmed", wallet.rebroadcastwallettx, txid1)
+        assert_raises_rpc_error(-8, f"{txid2} is not eligible to be broadcast, transaction is confirmed", wallet.rebroadcastwallettx, txid2)
+
+        # 5. RBF-replaced transaction is ineligible while replacement is in mempool,
+        # while the replacement itself is eligible; once replacement confirms, original is conflicted.
+        bump_orig = wallet.sendtoaddress(def_wallet.getnewaddress(), 0.2)
+        bump_txid = wallet.bumpfee(bump_orig)["txid"]
+        bump_wtxid = wallet.gettransaction(bump_txid)["wtxid"]
+        assert_raises_rpc_error(
+            -8,
+            f"{bump_orig} is not eligible to be broadcast, transaction is replaced by {bump_txid}",
+            wallet.rebroadcastwallettx,
+            bump_orig,
+        )
+        peer_bump = node.add_p2p_connection(P2PTxInvStore())
+        assert_equal(wallet.rebroadcastwallettx(bump_txid), None)
+        peer_bump.wait_for_broadcast([bump_wtxid])
+
+        self.generate(node, 1, sync_fun=self.no_op)
+        assert_raises_rpc_error(-8, f"{bump_orig} is not eligible to be broadcast, transaction is conflicted", wallet.rebroadcastwallettx, bump_orig)
+
+        # 6. Evicted (not-in-mempool) transactions: abandoned tx, missing-parent rejection,
+        # and manual recovery rebroadcast back into mempool and to peers.
+        utxo_parent, utxo_abandon = [u for u in wallet.listunspent() if u["amount"] >= 0.5][:2]
+        parent_addr = wallet.getnewaddress()
+        evict_parent = wallet.send(outputs=[{parent_addr: 0.4}], inputs=[utxo_parent])["txid"]
+        evict_parent_info = wallet.gettransaction(evict_parent, verbose=True)
+        evict_parent_wtxid = evict_parent_info["wtxid"]
+        parent_vout = next(
+            o["n"] for o in evict_parent_info["decoded"]["vout"]
+            if o["scriptPubKey"]["address"] == parent_addr
+        )
+        evict_child = wallet.send(
+            outputs=[{def_wallet.getnewaddress(): 0.3}],
+            inputs=[{"txid": evict_parent, "vout": parent_vout}],
+        )["txid"]
+        evict_child_wtxid = wallet.gettransaction(evict_child)["wtxid"]
+        abandon_tx = wallet.send(outputs=[{def_wallet.getnewaddress(): 0.2}], inputs=[utxo_abandon])["txid"]
+
+        # Advance mocktime past mempool expiry and submit an unrelated tx to trigger eviction.
+        entry_time = max(
+            node.getmempoolentry(evict_parent)["time"],
+            node.getmempoolentry(evict_child)["time"],
+            node.getmempoolentry(abandon_tx)["time"],
+        )
+        node.setmocktime(entry_time + 60 * 60 * DEFAULT_MEMPOOL_EXPIRY_HOURS + 5)
+        def_wallet.sendtoaddress(def_wallet.getnewaddress(), 0.1)
+        for evicted in (evict_parent, evict_child, abandon_tx):
+            assert_raises_rpc_error(-5, "Transaction not in mempool", node.getmempoolentry, evicted)
+
+        # Abandoned transaction is ineligible.
+        wallet.abandontransaction(abandon_tx)
+        assert_raises_rpc_error(-8, f"{abandon_tx} is not eligible to be broadcast, transaction is abandoned", wallet.rebroadcastwallettx, abandon_tx)
+
+        # Evicted child fails with mempool rejection before parent is resubmitted.
+        assert_raises_rpc_error(-1, "bad-txns-inputs-missingorspent", wallet.rebroadcastwallettx, evict_child)
+
+        # Manually rebroadcasting evicted parent and child restores them to mempool and broadcasts to peers.
+        peer_evicted = node.add_p2p_connection(P2PTxInvStore())
+        with node.assert_debug_log(expected_msgs=[
+            f"Submitting wtx {evict_parent} to mempool and for broadcast to peers",
+            f"Submitting wtx {evict_child} to mempool and for broadcast to peers",
+        ]):
+            assert_equal(wallet.rebroadcastwallettx(evict_parent), None)
+            assert_equal(wallet.rebroadcastwallettx(evict_child), None)
+            peer_evicted.wait_for_broadcast([evict_parent_wtxid, evict_child_wtxid])
+        node.getmempoolentry(evict_parent)
+        node.getmempoolentry(evict_child)
+
+        # 7. Wallet broadcast disabled (-walletbroadcast=0) and non-empty TransactionErrorString
+        # propagation on -maxtxfee rejection.
+        node1 = self.nodes[1]
+        high_fee_txid = node1.sendtoaddress(address=node1.getnewaddress(), amount=0.5, fee_rate=500)
+
+        self.restart_node(1, extra_args=[f"-mocktime={node1.mocktime}", "-persistmempool=0", "-walletbroadcast=0"])
+        assert_raises_rpc_error(-5, "Transaction not in mempool", node1.getmempoolentry, high_fee_txid)
+        assert_raises_rpc_error(-1, "Wallet broadcast is disabled", node1.rebroadcastwallettx, high_fee_txid)
+
+        self.restart_node(1, extra_args=[f"-mocktime={node1.mocktime}", "-persistmempool=0", "-maxtxfee=0.0001"])
+        assert_raises_rpc_error(-5, "Transaction not in mempool", node1.getmempoolentry, high_fee_txid)
+        assert_raises_rpc_error(-1, "Fee exceeds maximum configured by user (maxtxfee)", node1.rebroadcastwallettx, high_fee_txid)
 
     def run_test(self):
         node = self.nodes[0]  # alias
