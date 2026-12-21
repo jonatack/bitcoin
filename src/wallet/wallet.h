@@ -445,6 +445,7 @@ private:
     void UpdateTrucSiblingConflicts(const CWalletTx& parent_wtx, const Txid& child_txid, bool add_conflict) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     util::Expected<void, WalletError> TransactionCanBeBroadcast(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool BroadcastTxToMempoolAndRelay(CWalletTx& wtx, std::string& err_string, node::TxBroadcast broadcast_method) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
 public:
     /**
@@ -636,7 +637,7 @@ public:
     /** Return true if all conditions for periodically resending transactions are met. */
     bool ShouldResend() const;
     void ResubmitWalletTransactions(node::TxBroadcast broadcast_method, bool force);
-    util::Expected<void, WalletError> TransactionCanBeBroadcast(const Txid& txid) const;
+    util::Expected<void, WalletError> TransactionCanBeBroadcast(const Txid& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_wallet);
     util::Expected<void, WalletError> RebroadcastSingleTransaction(const Txid& txid) EXCLUSIVE_LOCKS_REQUIRED(!cs_wallet);
 
     OutputType TransactionChangeType(const std::optional<OutputType>& change_type, const std::vector<CRecipient>& vecSend) const;

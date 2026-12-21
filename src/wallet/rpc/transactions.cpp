@@ -1084,20 +1084,27 @@ RPCMethod rebroadcastwallettx()
 {
     return RPCMethod{"rebroadcastwallettx",
         "Rebroadcast the specified wallet transaction.\n"
+        "Only eligible for unconfirmed, non-abandoned, non-conflicted, non-coinbase wallet transactions that have not been replaced in the mempool.\n"
+        "Submits the transaction to the local mempool if absent and announces it to connected peers that have not already seen it.\n"
+        "Fails if wallet broadcasting is disabled (-walletbroadcast=0). Not affected by -privatebroadcast.\n"
         "Note that rebroadcasting a transaction may reveal that your node is involved as either a sender or receiver in the transaction.\n"
-        "Use listrawtransactions to see the wallet's transactions",
+        "Use listrawtransactions to see the wallet's transactions.\n",
         {
             {"txid", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The transaction id"},
         },
         RPCResult{RPCResult::Type::NONE, "", "If rebroadcast is successfully initiated"},
         RPCExamples{
-            HelpExampleCli("rebroadcastwallettx", "\"txid\"") +
-            HelpExampleRpc("rebroadcastwallettx", "\"txid\"")
+            HelpExampleCli("rebroadcastwallettx", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\"") +
+            HelpExampleRpc("rebroadcastwallettx", "\"1075db55d416d3ca199f55b6084e2115b9345e16c5cf302fc80e9d5fbf5d48d\"")
         },
         [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
         {
             std::shared_ptr<CWallet> const wallet = GetWalletForJSONRPCRequest(request);
             if (!wallet) return UniValue::VNULL;
+
+            // Make sure the results are valid at least up to the most recent block
+            // the user could have gotten from another RPC command prior to now
+            wallet->BlockUntilSyncedToCurrentChain();
 
             Txid txid{Txid::FromUint256(ParseHashV(request.params[0], "txid"))};
             util::Expected<void, WalletError> r = wallet->RebroadcastSingleTransaction(txid);
