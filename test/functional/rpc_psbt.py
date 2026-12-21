@@ -161,7 +161,9 @@ class PSBTTest(BitcoinTestFramework):
         utxos = wonline.listunspent(addresses=[offline_addr])
         raw = wonline.createrawtransaction([{"txid":utxos[0]["txid"], "vout":utxos[0]["vout"]}],[{online_addr:0.9999}])
         psbt = wonline.walletprocesspsbt(online_node.converttopsbt(raw))["psbt"]
-        assert "non_witness_utxo" not in mining_node.decodepsbt(psbt)["inputs"][0]
+        decoded_input = mining_node.decodepsbt(psbt)["inputs"][0]
+        assert "witness_utxo" in decoded_input
+        assert "non_witness_utxo" not in decoded_input
 
         # add non-witness UTXO manually
         psbt_new = PSBT.from_base64(psbt)
@@ -171,7 +173,9 @@ class PSBTTest(BitcoinTestFramework):
 
         # Have the offline node sign the PSBT (which will remove the non-witness UTXO)
         signed_psbt = offline_node.walletprocesspsbt(psbt_new.to_base64())
-        assert "non_witness_utxo" not in mining_node.decodepsbt(signed_psbt["psbt"])["inputs"][0]
+        decoded_signed_input = mining_node.decodepsbt(signed_psbt["psbt"])["inputs"][0]
+        assert "witness_utxo" in decoded_signed_input
+        assert "non_witness_utxo" not in decoded_signed_input
 
         # Make sure we can mine the resulting transaction
         txid = mining_node.sendrawtransaction(signed_psbt["hex"])
@@ -1763,8 +1767,9 @@ class PSBTTest(BitcoinTestFramework):
         assert_greater_than(len(parsed_psbt.o[vout].map[PSBT_OUT_TAP_TREE]), 0)
         assert "taproot_tree" in self.nodes[0].decodepsbt(psbt)["outputs"][vout]
         parsed_psbt.make_blank()
-        comb_psbt = self.nodes[0].combinepsbt([psbt, parsed_psbt.to_base64()])
-        assert_equal(comb_psbt, psbt)
+        blank_psbt = parsed_psbt.to_base64()
+        for psbts in ([psbt, blank_psbt], [blank_psbt, psbt]):
+            assert_equal(self.nodes[0].combinepsbt(psbts), psbt)
 
         self.log.info("Test that walletprocesspsbt both updates and signs a non-updated psbt containing Taproot inputs")
         addr = self.nodes[0].getnewaddress("", "bech32m")
@@ -1784,8 +1789,9 @@ class PSBTTest(BitcoinTestFramework):
         assert "taproot_internal_key" in decoded_output
         assert "taproot_tree" not in decoded_output
         parsed_psbt.make_blank()
-        comb_psbt = self.nodes[0].combinepsbt([signed_psbt, parsed_psbt.to_base64()])
-        assert_equal(comb_psbt, signed_psbt)
+        blank_psbt = parsed_psbt.to_base64()
+        for psbts in ([signed_psbt, blank_psbt], [blank_psbt, signed_psbt]):
+            assert_equal(self.nodes[0].combinepsbt(psbts), signed_psbt)
 
         self.log.info("Test walletprocesspsbt raises if an invalid sighashtype is passed")
         assert_raises_rpc_error(-8, "'all' is not a valid sighash parameter.", self.nodes[0].walletprocesspsbt, psbt=psbt, sighashtype="all")
