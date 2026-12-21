@@ -161,7 +161,8 @@ struct MempoolAcceptResult {
      * transaction's wtxid and may include others if this transaction was validated as part of a
      * package. This is not necessarily equivalent to the list of transactions passed to
      * ProcessNewPackage().
-     * Only present when m_result_type = ResultType::VALID. */
+     * Only present when m_result_type == ResultType::VALID or
+     * m_state.GetResult() == TxValidationResult::TX_RECONSIDERABLE. */
     const std::optional<std::vector<Wtxid>> m_wtxids_fee_calculations;
 
     /** The wtxid of the transaction in the mempool which has the same txid but different witness. */

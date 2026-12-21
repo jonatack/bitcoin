@@ -3466,12 +3466,15 @@ void PeerManagerImpl::ProcessPackageResult(const node::PackageToValidate& packag
                 case MempoolAcceptResult::ResultType::INVALID:
                 {
                     // TX_RECONSIDERABLE here is a package feerate failure, a duplicate of this tx's
-                    // standalone rejection, or the child's own low feerate after the parent was
-                    // accepted by itself (it is then reconsidered via the parent's work set). The
-                    // first is a property of this wtxid pair (already cached by
-                    // MempoolRejectedPackage), not of the tx: don't erase or reject the child, as
-                    // another peer may have a version of the parent with a different witness that
-                    // makes the package acceptable.
+                    // standalone rejection, the child's own low feerate after the parent was
+                    // accepted by itself, or "mempool full" for a tx that was submitted but then
+                    // evicted by the trailing LimitMempoolSize() in AcceptPackage(). Don't reject
+                    // the tx or erase it from the orphanage: a package feerate failure is a property
+                    // of this wtxid pair (already cached by MempoolRejectedPackage), not of the tx,
+                    // and another peer may have a version of the parent with a different witness
+                    // that makes the package acceptable; "mempool full" depends on the current
+                    // mempool minimum feerate; and a child whose parent was accepted is reconsidered
+                    // via the parent's work set.
                     if (tx_result.m_state.GetResult() == TxValidationResult::TX_RECONSIDERABLE) {
                         Assume(package_result.m_state.IsInvalid());
                         break;
