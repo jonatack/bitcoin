@@ -1739,18 +1739,29 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, 
                 results_final.emplace(wtxid, txresult);
             }
         } else if (const auto it{results_final.find(wtxid)}; it != results_final.end()) {
-            // Already-in-mempool transaction. Check to see if it's still there, as it could have
-            // been evicted when LimitMempoolSize() was called.
+            // Transaction that was already in the mempool or accepted individually above. Check to
+            // see if it's still there, as it could have been evicted when LimitMempoolSize() was
+            // called.
             Assume(it->second.m_result_type != MempoolAcceptResult::ResultType::INVALID);
             Assume(!individual_results_nonfinal.contains(wtxid));
             // Query by txid to include the same-txid-different-witness ones.
             if (!m_pool.exists(tx->GetHash())) {
                 package_state_final.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
                 TxValidationState mempool_full_state;
-                mempool_full_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "mempool full");
-                // Replace the previous result.
-                results_final.erase(wtxid);
-                results_final.emplace(wtxid, MempoolAcceptResult::Failure(mempool_full_state));
+                if (it->second.m_result_type == MempoolAcceptResult::ResultType::VALID) {
+                    // The tx no longer meets our (new) mempool minimum feerate but could be reconsidered in a package.
+                    mempool_full_state.Invalid(TxValidationResult::TX_RECONSIDERABLE, "mempool full");
+                    const auto new_result{MempoolAcceptResult::FeeFailure(mempool_full_state,
+                                                                          it->second.m_effective_feerate.value(),
+                                                                          it->second.m_wtxids_fee_calculations.value())};
+                    results_final.erase(it);
+                    results_final.emplace(wtxid, new_result);
+                } else {
+                    mempool_full_state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "mempool full");
+                    // Replace the previous result.
+                    results_final.erase(it);
+                    results_final.emplace(wtxid, MempoolAcceptResult::Failure(mempool_full_state));
+                }
             }
         } else if (const auto it{individual_results_nonfinal.find(wtxid)}; it != individual_results_nonfinal.end()) {
             Assume(it->second.m_result_type == MempoolAcceptResult::ResultType::INVALID);
