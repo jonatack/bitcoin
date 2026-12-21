@@ -859,9 +859,11 @@ private:
      * Lock invariants:
      * - A txhash (txid or wtxid) in m_txrequest is not also in m_orphanage.
      * - A wtxid announcement in m_txrequest does not have its wtxid in m_lazy_recent_rejects or
-     *   m_lazy_recent_rejects_reconsiderable. Txid announcements are not constrained by wtxids in those filters,
-     *   even an equal one (the wtxid of a copy without witness): a txid announcement asks for the transaction
-     *   with any witness.
+     *   m_lazy_recent_rejects_reconsiderable. A txid announcement may still be present when an equal
+     *   wtxid (from a copy without witness) enters those filters: for m_lazy_recent_rejects_reconsiderable,
+     *   txid requests remain eligible (asking for the transaction with any witness); for
+     *   m_lazy_recent_rejects, AlreadyHaveTx() and GetRequestsToSend() still drop such txid announcements
+     *   lazily (except TX_INPUTS_NOT_STANDARD, which forgets txid announcements eagerly).
      * - A txhash (txid or wtxid) in m_txrequest is not also in m_lazy_recent_confirmed_transactions.
      * - Each data structure's limits hold (m_orphanage max size, m_txrequest per-peer limits, etc).
      */

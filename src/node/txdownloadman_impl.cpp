@@ -491,14 +491,14 @@ node::RejectedTxTodo TxDownloadManagerImpl::MempoolRejectedTx(const CTransaction
         // then we know that the witness was irrelevant to the policy
         // failure, since this check depends only on the txid
         // (the scriptPubKey being spent is covered by the txid).
-        // Add the txid to the reject filter to prevent repeated
-        // processing of this transaction in the event that child
-        // transactions are later received (resulting in
+        // Add the txid to the reject filter and forget all announcements
+        // for it to prevent repeated processing of this transaction in the
+        // event that child transactions are later received (resulting in
         // parent-fetching by txid via the orphan-handling logic).
-        // We only add the txid if it differs from the wtxid, to avoid wasting entries in the
-        // rolling bloom filter.
-        if (state.GetResult() == TxValidationResult::TX_INPUTS_NOT_STANDARD && ptx->HasWitness()) {
-            RecentRejectsFilter().insert(ptx->GetHash().ToUint256());
+        if (state.GetResult() == TxValidationResult::TX_INPUTS_NOT_STANDARD) {
+            // We only add the txid if it differs from the wtxid, to avoid wasting entries in the
+            // rolling bloom filter.
+            if (ptx->HasWitness()) RecentRejectsFilter().insert(ptx->GetHash().ToUint256());
             m_txrequest.ForgetTxHash(ptx->GetHash().ToUint256());
         }
     }

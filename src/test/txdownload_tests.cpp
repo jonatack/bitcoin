@@ -528,4 +528,39 @@ BOOST_FIXTURE_TEST_CASE(orphan_parent_request_survives_reject_from_other_peer, T
     }
 }
 
+// TX_INPUTS_NOT_STANDARD depends only on the txid, so rejecting a parent for that reason must
+// eagerly forget pending txid announcements (e.g. orphan resolution requests) regardless of
+// whether the rejected parent has a witness.
+BOOST_FIXTURE_TEST_CASE(inputs_not_standard_forgets_txid_announcements, TestChain100Setup)
+{
+    CTxMemPool& pool = *Assert(m_node.mempool);
+    node::TxDownloadOptions DEFAULT_OPTS{.m_mempool = pool, .m_deterministic_txrequest = true};
+    constexpr NodeId honest{1}, other{2};
+    TxValidationState state_orphan, state_nonstandard_inputs;
+    state_orphan.Invalid(TxValidationResult::TX_MISSING_INPUTS, "");
+    state_nonstandard_inputs.Invalid(TxValidationResult::TX_INPUTS_NOT_STANDARD, "");
+
+    for (const auto segwit_parent : {false, true}) {
+        node::TxDownloadManagerImpl txdownload_impl{DEFAULT_OPTS};
+        txdownload_impl.ConnectedPeer(honest, {/*m_preferred=*/true, /*m_relay_permissions=*/false, /*m_wtxid_relay=*/true});
+        txdownload_impl.ConnectedPeer(other, {/*m_preferred=*/false, /*m_relay_permissions=*/false, /*m_wtxid_relay=*/true});
+
+        const auto parent = CreatePlaceholderTx(segwit_parent);
+        const auto child = CreatePlaceholderTx(/*segwit=*/true);
+        BOOST_REQUIRE(child->vin[0].prevout.hash == parent->GetHash());
+
+        // Honest peer delivers the child; its missing parent is queued as a txid announcement.
+        BOOST_REQUIRE(txdownload_impl.ReceivedTx(honest, child).first);
+        txdownload_impl.MempoolRejectedTx(child, state_orphan, honest, /*first_time_failure=*/true);
+        BOOST_REQUIRE_EQUAL(txdownload_impl.m_txrequest.Count(honest), 1);
+
+        // Another peer delivers the parent, which fails TX_INPUTS_NOT_STANDARD. Both the reject
+        // filter and m_txrequest must reflect the txid immediately, even when !HasWitness().
+        BOOST_REQUIRE(txdownload_impl.ReceivedTx(other, parent).first);
+        txdownload_impl.MempoolRejectedTx(parent, state_nonstandard_inputs, other, /*first_time_failure=*/true);
+        BOOST_CHECK(txdownload_impl.RecentRejectsFilter().contains(parent->GetHash().ToUint256()));
+        BOOST_CHECK_EQUAL(txdownload_impl.m_txrequest.Count(honest), 0);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
