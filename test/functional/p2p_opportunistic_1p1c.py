@@ -240,8 +240,7 @@ class PackageRelayTest(BitcoinTestFramework):
         assert med_fee_child["txid"] not in node_mempool
 
     @cleanup
-    def test_trimmed_package(self):
-        self.log.info("Check that a 1p1c package evicted right after submission can be bumped by another child")
+    def test_trimmed_package(self, wallet):
         node = self.nodes[0]
         node.setmocktime(int(time.time()))
         mempoolmin_feerate = node.getmempoolinfo()["mempoolminfee"]
@@ -251,14 +250,17 @@ class PackageRelayTest(BitcoinTestFramework):
         assert_greater_than(target_vsize_each * 2, node.getmempoolinfo()["maxmempool"] - node.getmempoolinfo()["usage"])
         # The parent is just below mempoolminfee. Parent + child are above mempoolminfee but are the
         # worst chunk once submitted, so they are evicted immediately.
-        low_fee_parent = self.wallet.create_self_transfer(fee_rate=mempoolmin_feerate - Decimal("0.0000001"), target_vsize=target_vsize_each, confirmed_only=True)
-        low_fee_child = self.wallet.create_self_transfer(utxo_to_spend=low_fee_parent["new_utxo"], fee_rate=worst_feerate_btcvb * 1000 - Decimal("0.0000001"), target_vsize=target_vsize_each)
+        low_fee_parent = wallet.create_self_transfer(fee_rate=mempoolmin_feerate - Decimal("0.0000001"), target_vsize=target_vsize_each, confirmed_only=True)
+        low_fee_child = wallet.create_self_transfer(utxo_to_spend=low_fee_parent["new_utxo"], fee_rate=worst_feerate_btcvb * 1000 - Decimal("0.0000001"), target_vsize=target_vsize_each)
         package_feerate_btcvb = (low_fee_parent["fee"] + low_fee_child["fee"]) / (low_fee_parent["tx"].get_vsize() + low_fee_child["tx"].get_vsize())
         assert_greater_than(worst_feerate_btcvb, package_feerate_btcvb)
         assert_greater_than(package_feerate_btcvb, mempoolmin_feerate / 1000)
-        high_fee_child = self.wallet.create_self_transfer(utxo_to_spend=low_fee_parent["new_utxo"], fee=Decimal("0.01"))
+        # Match target_vsize_each so that accepting low_fee_parent + high_fee_child also triggers
+        # eviction of the old worst chunk, keeping mempoolminfee < worst_feerate_btcvb for later tests.
+        high_fee_child = wallet.create_self_transfer(utxo_to_spend=low_fee_parent["new_utxo"], fee=Decimal("0.01"), target_vsize=target_vsize_each)
 
         peer_sender = node.add_outbound_p2p_connection(P2PInterface(), p2p_idx=1, connection_type="outbound-full-relay")
+        peer_ignored = node.add_outbound_p2p_connection(P2PInterface(), p2p_idx=2, connection_type="outbound-full-relay")
 
         # 1. Send parent, rejected for being low feerate.
         parent_wtxid_int = low_fee_parent["tx"].wtxid_int
@@ -282,6 +284,11 @@ class PackageRelayTest(BitcoinTestFramework):
         assert low_fee_child["txid"] not in node.getrawmempool()
         assert_greater_than(node.getmempoolinfo()["mempoolminfee"], package_feerate_btcvb * 1000)
 
+        # Both evicted transactions should be in the reconsiderable reject filter, so standalone
+        # announcements from another peer are ignored.
+        peer_ignored.send_and_ping(msg_inv([CInv(t=MSG_WTX, h=parent_wtxid_int), CInv(t=MSG_WTX, h=low_child_wtxid_int)]))
+        assert "getdata" not in peer_ignored.last_message
+
         # 4. Send a high feerate (orphan) child. The parent is requested and reconsidered with it.
         high_child_wtxid_int = high_fee_child["tx"].wtxid_int
         peer_sender.send_and_ping(msg_inv([CInv(t=MSG_WTX, h=high_child_wtxid_int)]))
@@ -294,6 +301,7 @@ class PackageRelayTest(BitcoinTestFramework):
         node_mempool = node.getrawmempool()
         assert low_fee_parent["txid"] in node_mempool
         assert high_fee_child["txid"] in node_mempool
+        assert low_fee_child["txid"] not in node_mempool
 
     @cleanup
     def test_orphan_consensus_failure(self):
@@ -706,7 +714,12 @@ class PackageRelayTest(BitcoinTestFramework):
 
         self.test_orphanage_dos_large()
         self.test_orphanage_dos_many()
-        self.test_trimmed_package()
+
+        self.log.info("Check that a 1p1c package evicted right after submission can be bumped by another child (parent txid != wtxid)")
+        self.test_trimmed_package(self.wallet)
+
+        self.log.info("Check that a 1p1c package evicted right after submission can be bumped by another child (parent txid == wtxid)")
+        self.test_trimmed_package(self.wallet_nonsegwit)
 
 
 if __name__ == '__main__':
