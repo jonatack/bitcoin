@@ -16,7 +16,6 @@
 #include <string>
 #include <utility>
 
-class ArgsManager;
 class CKey;
 enum class OutputType;
 namespace node {
@@ -34,6 +33,8 @@ inline constexpr DatabaseFormat DATABASE_FORMATS[] = {
 
 inline const std::string ADDRESS_BCRT1_UNSPENDABLE = "bcrt1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq3xueyj";
 
+/** Create an in-memory descriptor wallet with m_keypool_size = 1 (not DEFAULT_KEYPOOL_SIZE)
+ *  to avoid pre-deriving a large keypool in unit tests. */
 std::unique_ptr<CWallet> NewWallet(const node::NodeContext& node);
 std::unique_ptr<CWallet> CreateSyncedWallet(const node::NodeContext& node, const CKey& key);
 

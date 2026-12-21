@@ -9,6 +9,8 @@
 #include <key_io.h>
 #include <node/context.h>
 #include <test/util/setup_common.h>
+#include <uint256.h>
+#include <util/check.h>
 #include <validation.h>
 #include <validationinterface.h>
 #include <wallet/context.h>
@@ -33,19 +35,25 @@ std::unique_ptr<CWallet> NewWallet(const node::NodeContext& node)
 
 std::unique_ptr<CWallet> CreateSyncedWallet(const node::NodeContext& node, const CKey& key)
 {
-    const CChain& cchain{WITH_LOCK(Assert(node.chainman)->GetMutex(), return node.chainman->ActiveChain())};
-    auto wallet = NewWallet(node);
+    uint256 genesis_hash;
+    uint256 tip_hash;
+    int tip_height;
     {
-        LOCK2(wallet->cs_wallet, ::cs_main);
-        wallet->SetLastBlockProcessed(cchain.Height(), cchain.Tip()->GetBlockHash());
+        LOCK(Assert(node.chainman)->GetMutex());
+        const CChain& active_chain{node.chainman->ActiveChain()};
+        genesis_hash = active_chain.Genesis()->GetBlockHash();
+        tip_hash = active_chain.Tip()->GetBlockHash();
+        tip_height = active_chain.Height();
     }
+    auto wallet = NewWallet(node);
+    WITH_LOCK(wallet->cs_wallet, wallet->SetLastBlockProcessed(tip_height, tip_hash));
     AddKey(*wallet, key);
     WalletRescanReserver reserver(*wallet);
     reserver.reserve();
-    ScanResult result = wallet->Scanner().Scan(cchain.Genesis()->GetBlockHash(), /*start_height=*/0, /*max_height=*/{}, reserver, /*save_progress=*/false);
+    ScanResult result = wallet->Scanner().Scan(genesis_hash, /*start_height=*/0, /*max_height=*/{}, reserver, /*save_progress=*/false);
     assert(result.status == ScanResult::SUCCESS);
-    assert(result.last_scanned_block == cchain.Tip()->GetBlockHash());
-    assert(*result.last_scanned_height == cchain.Height());
+    assert(result.last_scanned_block == tip_hash);
+    assert(*result.last_scanned_height == tip_height);
     assert(result.last_failed_block.IsNull());
     return wallet;
 }
