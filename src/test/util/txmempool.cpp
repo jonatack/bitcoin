@@ -113,11 +113,11 @@ std::optional<std::string> CheckPackageMempoolAcceptResult(const Package& txns,
                     atmp_result.m_state.GetResult() == TxValidationResult::TX_RECONSIDERABLE};
         if (atmp_result.m_effective_feerate.has_value() != valid_or_reconsiderable) {
             return strprintf("tx %s result should %shave m_effective_feerate",
-                                    wtxid.ToString(), valid ? "" : "not ");
+                                    wtxid.ToString(), valid_or_reconsiderable ? "" : "not ");
         }
         if (atmp_result.m_wtxids_fee_calculations.has_value() != valid_or_reconsiderable) {
-            return strprintf("tx %s result should %shave m_effective_feerate",
-                                    wtxid.ToString(), valid ? "" : "not ");
+            return strprintf("tx %s result should %shave m_wtxids_fee_calculations",
+                                    wtxid.ToString(), valid_or_reconsiderable ? "" : "not ");
         }
 
         if (mempool) {
