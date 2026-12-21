@@ -172,9 +172,11 @@ class TxOrphanageImpl final : public TxOrphanage {
      * number of peers and thus global {latency score, memory} limits. */
     std::unordered_map<NodeId, PeerDoSInfo> m_peer_orphanage_info;
 
-    /** Erase from m_orphans and update m_peer_orphanage_info. */
+    /** Erase from m_orphans and update m_peer_orphanage_info. If handover_reconsider is true and the
+     * erased announcement is reconsiderable, hand reconsideration over to another announcer of the
+     * same wtxid (if any). */
     template<typename Tag>
-    void Erase(Iter<Tag> it);
+    void Erase(Iter<Tag> it, bool handover_reconsider = true);
 
     /** Erase by wtxid. */
     bool EraseTxInternal(const Wtxid& wtxid);
@@ -236,7 +238,7 @@ public:
 };
 
 template<typename Tag>
-void TxOrphanageImpl::Erase(Iter<Tag> it)
+void TxOrphanageImpl::Erase(Iter<Tag> it, bool handover_reconsider)
 {
     // Update m_peer_orphanage_info and clean up entries if they point to an empty struct.
     // This means peers that are not storing any orphans do not have an entry in
@@ -265,25 +267,30 @@ void TxOrphanageImpl::Erase(Iter<Tag> it)
         }
     }
 
+    const bool reconsider{it->m_reconsider};
+    const Wtxid wtxid{it->m_tx->GetWitnessHash()};
+    m_orphans.get<Tag>().erase(it);
+
     // If this was the (unique) reconsiderable announcement for its wtxid, hand reconsideration over to
-    // a remaining announcer, so that the announcer going away (through disconnection or eviction) does
-    // not leave the orphan unprocessed. Which one does not matter; the lowest NodeId needs no
-    // randomness here. If there is none, the wtxid won't have any reconsiderable announcements left
-    // after erasing.
-    if (it->m_reconsider) {
-        const auto& wtxid{it->m_tx->GetWitnessHash()};
-        auto& index_by_wtxid = m_orphans.get<ByWtxid>();
-        auto it_other = index_by_wtxid.lower_bound(ByWtxidView{wtxid, MIN_PEER});
-        if (it_other->m_announcer == it->m_announcer) ++it_other;
-        if (it_other != index_by_wtxid.end() && it_other->m_tx->GetWitnessHash() == wtxid) {
-            static constexpr auto mark_reconsidered_modifier = [](auto& ann) { ann.m_reconsider = true; };
-            index_by_wtxid.modify(it_other, mark_reconsidered_modifier);
+    // a remaining announcer (unless all announcements for this wtxid are being erased), so that the
+    // announcer going away (through disconnection or eviction) does not leave the orphan unprocessed.
+    // Which one does not matter; the lowest NodeId needs no randomness here. If there is none, the
+    // wtxid no longer has any reconsiderable announcements.
+    if (reconsider) {
+        if (handover_reconsider) {
+            auto& index_by_wtxid = m_orphans.get<ByWtxid>();
+            auto it_other = index_by_wtxid.lower_bound(ByWtxidView{wtxid, MIN_PEER});
+            if (it_other != index_by_wtxid.end() && it_other->m_tx->GetWitnessHash() == wtxid) {
+                static constexpr auto mark_reconsidered_modifier = [](auto& ann) { ann.m_reconsider = true; };
+                Assume(!it_other->m_reconsider);
+                index_by_wtxid.modify(it_other, mark_reconsidered_modifier);
+            } else {
+                m_reconsiderable_wtxids.erase(wtxid);
+            }
         } else {
             m_reconsiderable_wtxids.erase(wtxid);
         }
     }
-
-    m_orphans.get<Tag>().erase(it);
 }
 
 bool TxOrphanageImpl::IsUnique(Iter<ByWtxid> it) const
@@ -409,7 +416,7 @@ bool TxOrphanageImpl::EraseTxInternal(const Wtxid& wtxid)
     const auto txid = it->m_tx->GetHash();
     while (it != it_end) {
         Assume(it->m_tx->GetWitnessHash() == wtxid);
-        Erase<ByWtxid>(it++);
+        Erase<ByWtxid>(it++, /*handover_reconsider=*/false);
         num_ann += 1;
     }
     LogDebug(BCLog::TXPACKAGES, "removed orphan tx %s (wtxid=%s) (%u announcements)\n", txid.ToString(), wtxid.ToString(), num_ann);

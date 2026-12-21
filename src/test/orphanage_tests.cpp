@@ -883,15 +883,19 @@ BOOST_AUTO_TEST_CASE(peer_worksets)
         orphanage->SanityCheck();
         BOOST_CHECK(!orphanage->HaveTxToReconsider(assigned_peer));
 
-        // Erasing the tx while it is reconsiderable leaves nothing to reconsider.
+        // Erasing the tx while it is reconsiderable (including with multiple announcers) leaves
+        // nothing to reconsider.
+        BOOST_CHECK(orphanage->AddAnnouncer(orphan_wtxid, next_peer));
+        BOOST_CHECK(orphanage->AddAnnouncer(orphan_wtxid, last_peer));
         BOOST_CHECK_EQUAL(orphanage->AddChildrenToWorkSet(*tx_missing_parent, det_rand).size(), 1);
-        BOOST_CHECK(orphanage->HaveTxToReconsider(assigned_peer));
+        BOOST_CHECK_EQUAL(orphanage->HaveTxToReconsider(node0) + orphanage->HaveTxToReconsider(node1) + orphanage->HaveTxToReconsider(node2), 1);
 
         // Delete this tx, clearing the orphanage.
         BOOST_CHECK_EQUAL(orphanage->EraseTx(orphan_wtxid), 1);
         orphanage->SanityCheck();
         BOOST_CHECK_EQUAL(orphanage->CountUniqueOrphans(), 0);
         for (NodeId node = node0; node <= node2; ++node) {
+            BOOST_CHECK(!orphanage->HaveTxToReconsider(node));
             BOOST_CHECK_EQUAL(orphanage->GetTxToReconsider(node), nullptr);
             BOOST_CHECK(!orphanage->HaveTxFromPeer(orphan_wtxid, node));
         }
