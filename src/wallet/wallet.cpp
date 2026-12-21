@@ -1786,13 +1786,12 @@ util::Expected<void, WalletError> CWallet::RebroadcastSingleTransaction(const Tx
     if (it == mapWallet.end()) {
         return util::Unexpected{WalletError{WalletErrorCode::InvalidParameter, strprintf(_("%s not in wallet"), txid.ToString())}};
     }
-    util::Expected<void, WalletError> can_broadcast = TransactionCanBeBroadcast(it->second);
-    if (!can_broadcast) {
+    if (const auto can_broadcast{TransactionCanBeBroadcast(it->second)}; !can_broadcast) {
         return util::Unexpected{can_broadcast.error()};
     }
     std::string err;
-    if (!SubmitTxMemoryPoolAndRelay(it->second, err, node::TxBroadcast::MEMPOOL_AND_BROADCAST_TO_ALL)) {
-        return util::Unexpected{WalletError{WalletErrorCode::MiscError, Untranslated(err)}};
+    if (!BroadcastTxToMempoolAndRelay(it->second, err, node::TxBroadcast::MEMPOOL_AND_BROADCAST_TO_ALL)) {
+        return util::Unexpected{WalletError{WalletErrorCode::MiscError, err.empty() ? _("Transaction broadcast failed") : Untranslated(err)}};
     }
     return {};
 }
@@ -1813,14 +1812,18 @@ util::Expected<void, WalletError> CWallet::TransactionCanBeBroadcast(const CWall
     // Can't relay if wallet is not broadcasting
     if (!GetBroadcastTransactions()) return util::Unexpected{WalletError{WalletErrorCode::MiscError, _("Wallet broadcast is disabled")}};
     // Don't relay abandoned transactions
-    if (wtx.isAbandoned()) return util::Unexpected{WalletError{WalletErrorCode::InvalidParameter, strprintf(_("%s is not eligible to be rebroadcast, tx is abandoned"), wtx.GetHash().ToString())}};
+    if (wtx.isAbandoned()) return util::Unexpected{WalletError{WalletErrorCode::InvalidParameter, strprintf(_("%s is not eligible to be broadcast, transaction is abandoned"), wtx.GetHash().ToString())}};
     // Don't try to submit coinbase transactions. These would fail anyway but would
     // cause log spam.
-    if (wtx.IsCoinBase()) return util::Unexpected{WalletError{WalletErrorCode::InvalidParameter, strprintf(_("%s is not eligible to be rebroadcast, tx is a coinbase"), wtx.GetHash().ToString())}};
+    if (wtx.IsCoinBase()) return util::Unexpected{WalletError{WalletErrorCode::InvalidParameter, strprintf(_("%s is not eligible to be broadcast, transaction is a coinbase"), wtx.GetHash().ToString())}};
     // Don't try to submit conflicted or confirmed transactions.
     const int depth = GetTxDepthInMainChain(wtx);
-    if (depth > 0) return util::Unexpected{WalletError{WalletErrorCode::InvalidParameter, strprintf(_("%s is not eligible to be rebroadcast, tx is confirmed"), wtx.GetHash().ToString())}};
-    if (depth < 0) return util::Unexpected{WalletError{WalletErrorCode::InvalidParameter, strprintf(_("%s is not eligible to be rebroadcast, tx is conflicted"), wtx.GetHash().ToString())}};
+    if (depth > 0) return util::Unexpected{WalletError{WalletErrorCode::InvalidParameter, strprintf(_("%s is not eligible to be broadcast, transaction is confirmed"), wtx.GetHash().ToString())}};
+    if (depth < 0) return util::Unexpected{WalletError{WalletErrorCode::InvalidParameter, strprintf(_("%s is not eligible to be broadcast, transaction is conflicted"), wtx.GetHash().ToString())}};
+    // Don't relay transactions superseded by a replacement currently in the mempool.
+    if (wtx.m_replaced_by_txid && HaveChain() && chain().isInMempool(*wtx.m_replaced_by_txid)) {
+        return util::Unexpected{WalletError{WalletErrorCode::InvalidParameter, strprintf(_("%s is not eligible to be broadcast, transaction is replaced by %s"), wtx.GetHash().ToString(), wtx.m_replaced_by_txid->ToString())}};
+    }
     return {};
 }
 
@@ -1830,7 +1833,19 @@ bool CWallet::SubmitTxMemoryPoolAndRelay(CWalletTx& wtx,
 {
     AssertLockHeld(cs_wallet);
 
-    if (!TransactionCanBeBroadcast(wtx)) return false;
+    if (const auto can_broadcast{TransactionCanBeBroadcast(wtx)}; !can_broadcast) {
+        err_string = can_broadcast.error().message.original;
+        return false;
+    }
+
+    return BroadcastTxToMempoolAndRelay(wtx, err_string, broadcast_method);
+}
+
+bool CWallet::BroadcastTxToMempoolAndRelay(CWalletTx& wtx,
+                                           std::string& err_string,
+                                           node::TxBroadcast broadcast_method) const
+{
+    AssertLockHeld(cs_wallet);
 
     const char* what{""};
     switch (broadcast_method) {

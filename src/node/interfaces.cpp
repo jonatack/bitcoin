@@ -10,6 +10,7 @@
 #include <chainparams.h>
 #include <coins.h>
 #include <common/args.h>
+#include <common/messages.h>
 #include <common/settings.h>
 #include <consensus/amount.h>
 #include <consensus/merkle.h>
@@ -689,6 +690,9 @@ public:
                               std::string& err_string) override
     {
         const TransactionError err = BroadcastTransaction(m_node, tx, err_string, max_tx_fee, max_tx_fee_rate, broadcast_method, /*wait_callback=*/false);
+        if (err != TransactionError::OK && err_string.empty()) {
+            err_string = common::TransactionErrorString(err).original;
+        }
         // Chain clients only care about failures to accept the tx to the mempool. Disregard non-mempool related failures.
         // Note: this will need to be updated if BroadcastTransaction() is updated to return other non-mempool failures
         // that Chain clients do not need to know about.
