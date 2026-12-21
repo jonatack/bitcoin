@@ -36,6 +36,44 @@ using common::TransactionErrorString;
 using node::TransactionError;
 
 namespace wallet {
+static constexpr auto DEPRECATED_REPLACEABLE_MSG{
+    "Deprecated \"replaceable\" argument passed. Run with -deprecatedrpc=bip125 startup option to use it."
+};
+
+static std::optional<bool> ParseDeprecatedReplaceableParam(const CWallet& wallet, const UniValue& param)
+{
+    if (param.isNull()) return std::nullopt;
+    if (!wallet.chain().rpcEnableDeprecated("bip125")) {
+        throw JSONRPCError(RPC_METHOD_DEPRECATED, DEPRECATED_REPLACEABLE_MSG);
+    }
+    return param.get_bool();
+}
+
+static std::optional<bool> ParseDeprecatedReplaceableOption(const CWallet& wallet, const UniValue& options)
+{
+    if (!options.exists("replaceable")) return std::nullopt;
+    if (!wallet.chain().rpcEnableDeprecated("bip125")) {
+        throw JSONRPCError(RPC_METHOD_DEPRECATED, DEPRECATED_REPLACEABLE_MSG);
+    }
+    const UniValue& replaceable_arg{options["replaceable"]};
+    if (replaceable_arg.isNull()) return std::nullopt;
+    return replaceable_arg.get_bool();
+}
+
+static std::optional<bool> ParseConstructTxReplaceableOption(const CWallet& wallet, const UniValue& options)
+{
+    // Leave std::nullopt when omitted under the default (m_signal_rbf == true) so
+    // ConstructTransaction defaults to MAX_BIP125_RBF_SEQUENCE without rejecting
+    // explicit non-RBF input sequence numbers.
+    if (const std::optional<bool> rbf{ParseDeprecatedReplaceableOption(wallet, options)}) {
+        return rbf;
+    }
+    if (!wallet.m_signal_rbf) {
+        return false;
+    }
+    return std::nullopt;
+}
+
 std::vector<CRecipient> CreateRecipients(const std::vector<std::pair<CTxDestination, CAmount>>& outputs, const std::set<int>& subtract_fee_outputs)
 {
     std::vector<CRecipient> recipients;
@@ -318,11 +356,8 @@ RPCMethod sendtoaddress()
         comment_to = request.params[3].get_str();
 
     CCoinControl coin_control;
-    if (!request.params[5].isNull()) {
-        if (!pwallet->chain().rpcEnableDeprecated("bip125")) {
-            throw JSONRPCError(RPC_METHOD_DEPRECATED, "Deprecated \"replaceable\" argument passed. Run with -deprecatedrpc=bip125 startup option to use it.");
-        }
-        coin_control.m_signal_bip125_rbf = request.params[5].get_bool();
+    if (const std::optional<bool> rbf{ParseDeprecatedReplaceableParam(*pwallet, request.params[5])}) {
+        coin_control.m_signal_bip125_rbf = *rbf;
     }
 
     coin_control.m_avoid_address_reuse = GetAvoidReuseFlag(*pwallet, request.params[8]);
@@ -429,11 +464,8 @@ RPCMethod sendmany()
         comment = request.params[3].get_str();
 
     CCoinControl coin_control;
-    if (!request.params[5].isNull()) {
-        if (!pwallet->chain().rpcEnableDeprecated("bip125")) {
-            throw JSONRPCError(RPC_METHOD_DEPRECATED, "Deprecated \"replaceable\" argument passed. Run with -deprecatedrpc=bip125 startup option to use it.");
-        }
-        coin_control.m_signal_bip125_rbf = request.params[5].get_bool();
+    if (const std::optional<bool> rbf{ParseDeprecatedReplaceableParam(*pwallet, request.params[5])}) {
+        coin_control.m_signal_bip125_rbf = *rbf;
     }
 
     SetFeeEstimateMode(*pwallet, coin_control, /*conf_target=*/request.params[6], /*estimate_mode=*/request.params[7], /*fee_rate=*/request.params[8], /*override_min_fee=*/false);
@@ -591,11 +623,8 @@ CreatedTransactionResult FundTransaction(CWallet& wallet, const CMutableTransact
             coinControl.fOverrideFeeRate = true;
         }
 
-        if (options.exists("replaceable")) {
-            if (!wallet.chain().rpcEnableDeprecated("bip125")) {
-                throw JSONRPCError(RPC_METHOD_DEPRECATED, "Deprecated \"replaceable\" argument passed. Run with -deprecatedrpc=bip125 startup option to use it.");
-            }
-            coinControl.m_signal_bip125_rbf = options["replaceable"].get_bool();
+        if (const std::optional<bool> rbf{ParseDeprecatedReplaceableOption(wallet, options)}) {
+            coinControl.m_signal_bip125_rbf = *rbf;
         }
 
         if (options.exists("minconf")) {
@@ -1066,7 +1095,7 @@ static RPCMethod bumpfee_helper(std::string method_name)
 
     CCoinControl coin_control;
     // optional parameters
-    coin_control.m_signal_bip125_rbf = true;
+    coin_control.m_signal_bip125_rbf = DEFAULT_WALLET_RBF;
     std::vector<CTxOut> outputs;
 
     std::optional<uint32_t> original_change_index;
@@ -1098,11 +1127,8 @@ static RPCMethod bumpfee_helper(std::string method_name)
 
         auto conf_target = options.exists("confTarget") ? options["confTarget"] : options["conf_target"];
 
-        if (options.exists("replaceable")) {
-            if (!pwallet->chain().rpcEnableDeprecated("bip125")) {
-                throw JSONRPCError(RPC_METHOD_DEPRECATED, "Deprecated \"replaceable\" argument passed. Run with -deprecatedrpc=bip125 startup option to use it.");
-            }
-            coin_control.m_signal_bip125_rbf = options["replaceable"].get_bool();
+        if (const std::optional<bool> rbf{ParseDeprecatedReplaceableOption(*pwallet, options)}) {
+            coin_control.m_signal_bip125_rbf = *rbf;
         }
         SetFeeEstimateMode(*pwallet, coin_control, conf_target, options["estimate_mode"], options["fee_rate"], /*override_min_fee=*/false);
 
@@ -1299,7 +1325,7 @@ RPCMethod send()
             PreventOutdatedOptions(options);
 
 
-            bool rbf{options.exists("replaceable") ? options["replaceable"].get_bool() : pwallet->m_signal_rbf};
+            const std::optional<bool> rbf{ParseConstructTxReplaceableOption(*pwallet, options)};
             UniValue outputs(UniValue::VOBJ);
             outputs = NormalizeOutputs(request.params[0]);
             std::vector<CRecipient> recipients = CreateRecipients(
@@ -1431,6 +1457,7 @@ RPCMethod sendall()
                 },
                 /*fAllowNull=*/true, /*fStrict=*/true);
             CheckDeprecatedWatchonlyOption(*pwallet, options, "include_watching");
+            const std::optional<bool> rbf{ParseConstructTxReplaceableOption(*pwallet, options)};
             InterpretFeeEstimationInstructions(/*conf_target=*/request.params[1], /*estimate_mode=*/request.params[2], /*fee_rate=*/request.params[3], options);
 
 
@@ -1484,14 +1511,6 @@ RPCMethod sendall()
                 coin_control.m_max_tx_weight = TRUC_MAX_WEIGHT;
             } else {
                 coin_control.m_max_tx_weight = MAX_STANDARD_TX_WEIGHT;
-            }
-
-            bool rbf{pwallet->m_signal_rbf};
-            if (options.exists("replaceable")) {
-                if (!pwallet->chain().rpcEnableDeprecated("bip125")) {
-                    throw JSONRPCError(RPC_METHOD_DEPRECATED, "Deprecated \"replaceable\" argument passed. Run with -deprecatedrpc=bip125 startup option to use it.");
-                }
-                rbf = options["replaceable"].get_bool();
             }
 
             auto [fee_rate, fee_reason, returned_target] = GetMinimumFeeRate(*pwallet, coin_control);
@@ -1557,7 +1576,7 @@ RPCMethod sendall()
                     if (output.depth == 0 && coin_control.m_version == TRUC_VERSION) {
                         coin_control.m_max_tx_weight = TRUC_CHILD_MAX_WEIGHT;
                     }
-                    CTxIn input(output.outpoint.hash, output.outpoint.n, CScript(), rbf ? MAX_BIP125_RBF_SEQUENCE : CTxIn::MAX_SEQUENCE_NONFINAL);
+                    CTxIn input(output.outpoint.hash, output.outpoint.n, CScript(), rbf.value_or(pwallet->m_signal_rbf) ? MAX_BIP125_RBF_SEQUENCE : CTxIn::MAX_SEQUENCE_NONFINAL);
                     rawTx.vin.push_back(input);
                     total_input_value += output.txout.nValue;
                 }
@@ -1829,8 +1848,7 @@ RPCMethod walletcreatefundedpsbt()
     CCoinControl coin_control;
     coin_control.m_version = self.Arg<uint32_t>("version");
 
-    const UniValue &replaceable_arg = options["replaceable"];
-    const bool rbf{replaceable_arg.isNull() ? wallet.m_signal_rbf : replaceable_arg.get_bool()};
+    const std::optional<bool> rbf{ParseConstructTxReplaceableOption(wallet, options)};
     CMutableTransaction rawTx = ConstructTransaction(request.params[0], request.params[1], request.params[2], rbf, coin_control.m_version);
     UniValue outputs(UniValue::VOBJ);
     outputs = NormalizeOutputs(request.params[1]);

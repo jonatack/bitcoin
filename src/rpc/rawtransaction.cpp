@@ -150,6 +150,15 @@ static std::vector<RPCArg> CreateTxDoc()
     };
 }
 
+static std::optional<bool> ParseDeprecatedReplaceableArg(const UniValue& param)
+{
+    if (param.isNull()) return std::nullopt;
+    if (!IsDeprecatedRPCEnabled("bip125")) {
+        throw JSONRPCError(RPC_METHOD_DEPRECATED, "Deprecated \"replaceable\" argument passed. Run with -deprecatedrpc=bip125 startup option to use it.");
+    }
+    return param.get_bool();
+}
+
 // Update PSBT with information from the mempool, the UTXO set, the txindex, and the provided descriptors.
 // Optionally, sign the inputs that we can using information from the descriptors.
 PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std::any& context, const HidingSigningProvider& provider, std::optional<int> sighash_type, bool finalize)
@@ -416,13 +425,7 @@ static RPCMethod createrawtransaction()
                 },
         [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
 {
-    std::optional<bool> rbf;
-    if (!request.params[3].isNull()) {
-        if (!IsDeprecatedRPCEnabled("bip125")) {
-            throw JSONRPCError(RPC_METHOD_DEPRECATED, "Deprecated \"replaceable\" argument passed. Run with -deprecatedrpc=bip125 startup option to use it.");
-        }
-        rbf = request.params[3].get_bool();
-    }
+    std::optional<bool> rbf{ParseDeprecatedReplaceableArg(request.params[3])};
     CMutableTransaction rawTx = ConstructTransaction(request.params[0], request.params[1], request.params[2], rbf, self.Arg<uint32_t>("version"));
 
     return EncodeHexTx(CTransaction(rawTx));
@@ -1743,13 +1746,7 @@ static RPCMethod createpsbt()
                 },
         [](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
 {
-    std::optional<bool> rbf;
-    if (!request.params[3].isNull()) {
-        if (!IsDeprecatedRPCEnabled("bip125")) {
-            throw JSONRPCError(RPC_METHOD_DEPRECATED, "Deprecated \"replaceable\" argument passed. Run with -deprecatedrpc=bip125 startup option to use it.");
-        }
-        rbf = request.params[3].get_bool();
-    }
+    std::optional<bool> rbf{ParseDeprecatedReplaceableArg(request.params[3])};
     CMutableTransaction rawTx = ConstructTransaction(request.params[0], request.params[1], request.params[2], rbf, self.Arg<uint32_t>("version"));
 
     // Make a blank psbt
