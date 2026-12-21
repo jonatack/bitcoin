@@ -525,6 +525,16 @@ class SendallTest(BitcoinTestFramework):
         txid = self.wallet.sendall(recipients=[self.remainder_target], inputs=utxos)["txid"]
         assert_equal(self.wallet.gettransaction(txid=txid, verbose=True)["decoded"]["locktime"], 0)
 
+        self.log.info("Testing sendall does not do anti-fee-sniping when all sequences are final")
+        self.add_utxos([10, 11])
+        utxos = self.wallet.listunspent()
+        for utxo in utxos:
+            utxo["sequence"] = SEQUENCE_FINAL
+        txid = self.wallet.sendall(recipients=[self.remainder_target], inputs=utxos)["txid"]
+        decoded = self.wallet.gettransaction(txid=txid, verbose=True)["decoded"]
+        assert_equal(decoded["locktime"], 0)
+        assert_equal([i["sequence"] for i in decoded["vin"]], [SEQUENCE_FINAL] * len(utxos))
+
     # This tests needs to be the last one otherwise @cleanup will fail with "Transaction too large" error
     def sendall_fails_with_transaction_too_large(self):
         self.log.info("Test that sendall fails if resulting transaction is too large")

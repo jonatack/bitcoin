@@ -24,6 +24,7 @@ from test_framework.extendedkey import ExtendedPrivateKey
 from test_framework.messages import (
     COIN,
     MAX_BIP125_RBF_SEQUENCE,
+    MAX_SEQUENCE_NONFINAL,
 )
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
@@ -395,8 +396,16 @@ def test_segwit_bumpfee_succeeds(self, rbf_node, dest_address):
 
 def test_nonrbf_bumpfee_succeeds(self, peer_node, dest_address):
     self.log.info("Test that we can replace a non RBF transaction")
-    not_rbfid = peer_node.sendtoaddress(dest_address, Decimal("0.00090000"))
-    peer_node.bumpfee(not_rbfid)
+    utxo = peer_node.listunspent(minimumAmount=Decimal("0.01"))[0]
+    not_rbfid = peer_node.send(
+        outputs=[{dest_address: Decimal("0.00090000")}],
+        options={"inputs": [{"txid": utxo["txid"], "vout": utxo["vout"], "sequence": MAX_SEQUENCE_NONFINAL}]},
+    )["txid"]
+    decoded = peer_node.gettransaction(txid=not_rbfid, verbose=True)["decoded"]
+    assert_equal([i["sequence"] for i in decoded["vin"]], [MAX_SEQUENCE_NONFINAL])
+    bumped = peer_node.bumpfee(not_rbfid)
+    decoded_bumped = peer_node.gettransaction(txid=bumped["txid"], verbose=True)["decoded"]
+    assert_equal([i["sequence"] for i in decoded_bumped["vin"]], [MAX_BIP125_RBF_SEQUENCE])
     self.clear_mempool()
 
 
