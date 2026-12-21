@@ -33,16 +33,19 @@ public:
     virtual ~BlockTemplate() = default;
 
     /**
-    * Block header. Its nTime is a suggested timestamp; submitSolution()
-    * takes the final one.
-    *
-    * @note On testnet3 and testnet4 a block more than 20 minutes after the
-    *       previous block MUST use the minimum difficulty. Never roll more
-    *       than 20 minutes past the previous block's time on these networks,
-    *       or the block is invalid (bad-diffbits).
-    *       waitNext() returns a minimum difficulty template once that point
-    *       is reached.
-    */
+     * Block header. Its nTime is a suggested timestamp; submitSolution()
+     * takes the final one.
+     *
+     * @note On testnet3 and testnet4, except at difficulty adjustment
+     *       boundaries (heights divisible by 2016), a block more than
+     *       20 minutes after the previous block MUST use the minimum
+     *       difficulty. Never roll a non-minimum-difficulty template more
+     *       than 20 minutes past the previous block's time on these
+     *       networks (and do not roll a minimum-difficulty template back
+     *       to 20 minutes or less past it), or the block may be invalid
+     *       (bad-diffbits). waitNext() returns a minimum difficulty
+     *       template once that point is reached.
+     */
     virtual CBlockHeader getBlockHeader() = 0;
     // Block contains a dummy coinbase transaction that should not be used and
     // it may not match a transaction constructed from getCoinbaseTx().
@@ -103,8 +106,9 @@ public:
      *
      * @returns a new BlockTemplate or nothing if the timeout occurs.
      *
-     * On testnet this will additionally return a template with difficulty 1 if
-     * the tip is more than 20 minutes old.
+     * On testnet this will additionally return a template with difficulty 1 once
+     * the tip is more than 20 minutes old (except at difficulty adjustment
+     * boundaries).
      */
     virtual std::unique_ptr<BlockTemplate> waitNext(node::BlockWaitOptions options = {}) = 0;
 
