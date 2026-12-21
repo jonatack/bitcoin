@@ -19,9 +19,11 @@
 #include <test/util/script.h>
 #include <test/util/setup_common.h>
 #include <txmempool.h>
+#include <util/time.h>
 #include <validation.h>
 
 #include <array>
+#include <chrono>
 
 #include <boost/test/unit_test.hpp>
 
@@ -437,6 +439,17 @@ BOOST_FIXTURE_TEST_CASE(known_parent_in_package_does_not_poison_after_eviction, 
     CConnman::Options connman_options;
     connman_options.m_msgproc = peerman.get();
     connman.Init(connman_options);
+    // Tear down test nodes and detach peerman before peerman is destroyed, even if a BOOST_REQUIRE fails.
+    struct Teardown {
+        ConnmanTestMsg& connman;
+        PeerManager& peerman;
+        ~Teardown()
+        {
+            for (const CNode* peer : connman.TestNodes()) peerman.FinalizeNode(*peer);
+            connman.ClearTestNodes();
+            connman.SetMsgProc(nullptr);
+        }
+    } teardown{connman, *peerman};
 
     LOCK(NetEventsInterface::g_msgproc_mutex);
     constexpr ServiceFlags services{NODE_NETWORK | NODE_WITNESS};
@@ -478,10 +491,6 @@ BOOST_FIXTURE_TEST_CASE(known_parent_in_package_does_not_poison_after_eviction, 
     BOOST_REQUIRE(orphaned(child));
     deliver(honest, parent);
     BOOST_CHECK(m_node.mempool->exists(child->GetHash()));
-
-    for (CNode* peer : peers) peerman->FinalizeNode(*peer);
-    connman.ClearTestNodes();
-    connman.SetMsgProc(nullptr);
 }
 
 BOOST_FIXTURE_TEST_CASE(orphan_parent_request_survives_reject_from_other_peer, TestChain100Setup)
@@ -489,7 +498,8 @@ BOOST_FIXTURE_TEST_CASE(orphan_parent_request_survives_reject_from_other_peer, T
     CTxMemPool& pool = *Assert(m_node.mempool);
     node::TxDownloadOptions DEFAULT_OPTS{.m_mempool = pool, .m_deterministic_txrequest = true};
     constexpr NodeId honest{1}, other{2};
-    const std::chrono::microseconds now{GetTime<std::chrono::microseconds>()};
+    const auto now{GetTime<std::chrono::seconds>()};
+    SetMockTime(now);
     TxValidationState state_orphan, state_reconsiderable;
     state_orphan.Invalid(TxValidationResult::TX_MISSING_INPUTS, "");
     state_reconsiderable.Invalid(TxValidationResult::TX_RECONSIDERABLE, "");

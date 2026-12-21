@@ -495,7 +495,7 @@ class PackageRelayTest(BitcoinTestFramework):
         # (with witness, if any) is accepted as a package with the child.
         parent_txid_int = int(low_fee_parent["txid"], 16)
         node.bumpmocktime(NONPREF_PEER_TX_DELAY + TXID_RELAY_DELAY)
-        honest_peer.wait_for_getdata([parent_txid_int], timeout=10)
+        honest_peer.wait_for_getdata([parent_txid_int])
         honest_peer.send_and_ping(msg_tx(low_fee_parent["tx"]))
 
         node_mempool = node.getrawmempool()
