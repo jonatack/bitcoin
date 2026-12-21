@@ -106,7 +106,7 @@ private Q_SLOTS: // NOLINT(readability-redundant-access-specifiers)
     void copyTxPlainText();
     void openThirdPartyTxUrl(QString url);
     void abandonTx();
-    void rebroadcastTx();
+    void rebroadcastTx(bool checked);
     void bumpFee(bool checked);
 
 Q_SIGNALS:
