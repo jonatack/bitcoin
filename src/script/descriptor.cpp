@@ -2927,7 +2927,12 @@ std::vector<std::unique_ptr<PubkeyProvider>> ParsePubkey(std::string_view key_ex
 {
     uint32_t key_exp_index{0};
     const std::span<const char> expression{key_expression};
-    return ParsePubkey(key_exp_index, expression, ParseScriptContext::P2TR, out, error);
+    FlatSigningProvider tmp_out;
+    auto ret = ParsePubkey(key_exp_index, expression, ParseScriptContext::P2TR, tmp_out, error);
+    if (!ret.empty()) {
+        out.Merge(std::move(tmp_out));
+    }
+    return ret;
 }
 
 /** Check a descriptor checksum, and update desc to be the checksum-less part. */

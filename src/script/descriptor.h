@@ -171,10 +171,13 @@ protected:
 /** Parse a key expression using P2TR key rules
  *  - compressed, x-only, extended and musig() key expressions are accepted
  *  - uncompressed keys are rejected
- *  - WIF private keys are serialized as x-only
+ *  - top-level WIF private keys are serialized as x-only (WIF keys inside
+ *    musig() are serialized as compressed)
+ *  - multipath key expressions return one provider per path branch
  *
- *  Any private keys in the expression are added to `out`.
- *  If parsing fails, `error` is set and an empty vector is returned.
+ *  On success, any private keys in the expression are added to `out`.
+ *  If parsing fails, `out` is left unmodified, `error` is set, and an empty
+ *  vector is returned.
  */
 std::vector<std::unique_ptr<PubkeyProvider>> ParsePubkey(std::string_view key_expression, FlatSigningProvider& out, std::string& error);
 

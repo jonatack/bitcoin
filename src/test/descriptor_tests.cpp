@@ -1475,9 +1475,19 @@ BOOST_AUTO_TEST_CASE(parse_pubkey_multipath)
 
 BOOST_AUTO_TEST_CASE(parse_pubkey_invalid_keys)
 {
+    const std::string xprv{"xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc"};
+    const std::string xpub2{"xpub68NZiKmJWnxxS6aaHmn81bvJeTESw724CRDs6HbuccFQN9Ku14VQrADWgqbhhTHBaohPX4CjNLf9fq9MYo6oDaPPLPxSb7gwQN3ih19Zm4Y"};
+    const std::string wif{"L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1"};
+
     CheckUnparsablePubkey("04a34b99f22c790c4e36b2b3c2c35a36db06226e41c692fc82b8b56ac1c540c5bd5b8dec5235a0fa8722476c7709c02559e3aa73aa03918ba2d492eea75abea235", "Uncompressed keys are not allowed");
     CheckUnparsablePubkey("5KYZdUEo39z3FPrtuX2QbbwGnNP5zTd7yyr2SC1j299sBCnWjss", "Uncompressed keys are not allowed");
     CheckUnparsablePubkey("L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY2", "key 'L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY2' is not valid");
+
+    // Failed musig() parses after a valid private participant must not mutate out
+    CheckUnparsablePubkey("musig(" + xprv + ",invalid)", "musig(): key 'invalid' is not valid");
+    CheckUnparsablePubkey("musig(" + wif + ",invalid)", "musig(): key 'invalid' is not valid");
+    CheckUnparsablePubkey("musig(" + xprv + "," + xpub2 + ")/0h", "musig(): cannot have hardened derivation steps");
+    CheckUnparsablePubkey("musig(" + xprv + "/<0;1>," + xpub2 + "/<0;1;2>)", "musig(): Multipath derivation paths have mismatched lengths");
 }
 
 BOOST_AUTO_TEST_CASE(descriptor_literal_null_byte)
