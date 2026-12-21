@@ -112,7 +112,7 @@ public:
     /** Whether this represent multiple public keys at different positions. */
     virtual bool IsRange() const = 0;
 
-    /** Get the size of the generated public key(s) in bytes (33 or 65). */
+    /** Get the size of the generated public key(s) in bytes (32, 33, or 65). */
     virtual size_t GetSize() const = 0;
 
     enum class StringType {
@@ -139,7 +139,11 @@ public:
     /** Derive a private key, if private data is available in arg and put it into out. */
     virtual void GetPrivKey(int pos, const SigningProvider& arg, FlatSigningProvider& out) const = 0;
 
-    /** Whether private data for this provider is available in arg. */
+    /** Whether all private keys for this provider are available in arg.
+     *  For musig(), returns false if only a subset of participants have private
+     *  keys; check the signing provider populated by ParsePubkey() or
+     *  ToPrivateString() to detect whether any private key is present.
+     */
     virtual bool HavePrivateKeys(const SigningProvider& arg) const;
 
     /** Return the non-extended public key for this PubkeyProvider, if it has one. */
