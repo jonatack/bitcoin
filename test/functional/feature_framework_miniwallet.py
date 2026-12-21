@@ -33,6 +33,9 @@ class FeatureFrameworkMiniWalletTest(BitcoinTestFramework):
                 assert_equal(tx['tx'].get_vsize(), target_vsize)
                 child_tx = wallet.create_self_transfer_multi(utxos_to_spend=[tx["new_utxo"]], target_vsize=target_vsize)
                 assert_equal(child_tx['tx'].get_vsize(), target_vsize)
+                if target_vsize == 250 and mode_name != "RAW_OP_TRUE":
+                    res = self.nodes[0].testmempoolaccept([tx["hex"], child_tx["hex"]])
+                    assert all(r["allowed"] for r in res)
 
 
     def test_wallet_tagging(self):
