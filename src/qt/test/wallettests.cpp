@@ -8,6 +8,7 @@
 #include <interfaces/chain.h>
 #include <interfaces/node.h>
 #include <key_io.h>
+#include <node/interface_ui.h>
 #include <qt/bitcoinamountfield.h>
 #include <qt/bitcoinunits.h>
 #include <qt/clientmodel.h>
@@ -30,6 +31,7 @@
 #include <wallet/coincontrol.h>
 #include <wallet/scan.h>
 #include <wallet/test/util.h>
+#include <wallet/transaction.h>
 #include <wallet/wallet.h>
 
 #include <QAbstractButton>
@@ -39,8 +41,10 @@
 #include <QClipboard>
 #include <QDialogButtonBox>
 #include <QListView>
+#include <QMessageBox>
 #include <QObject>
 #include <QPushButton>
+#include <QTableView>
 #include <QTextEdit>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -132,6 +136,71 @@ void BumpFee(TransactionView& view, const Txid& txid, bool expectDisabled, std::
     }
     action->trigger();
     QVERIFY(text.indexOf(QString::fromStdString(expectError)) != -1);
+}
+
+//! Press "Yes" or "Cancel" button in modal rebroadcast confirmation dialog.
+void ConfirmRebroadcast(QString* text = nullptr, QMessageBox::StandardButton confirm_type = QMessageBox::Yes)
+{
+    QTimer::singleShot(0, [text, confirm_type]() {
+        for (QWidget* widget : QApplication::topLevelWidgets()) {
+            if (widget->inherits("QMessageBox") && widget->objectName().compare("rebroadcastConfirmDialog") == 0) {
+                QMessageBox* dialog = qobject_cast<QMessageBox*>(widget);
+                if (text) *text = dialog->text();
+                QAbstractButton* button = dialog->button(confirm_type);
+                button->setEnabled(true);
+                button->click();
+            }
+        }
+    });
+}
+
+//! Invoke rebroadcast action on txid and check results.
+void RebroadcastTx(TransactionView& view, const Txid& txid, bool expectDisabled, const std::string& expectError, bool cancel)
+{
+    QTableView* table = view.findChild<QTableView*>("transactionView");
+    QModelIndex index = FindTx(*table->selectionModel()->model(), txid);
+    QVERIFY2(index.isValid(), "Could not find RebroadcastTx txid");
+
+    // Select row in table, invoke context menu, and make sure rebroadcast action is
+    // enabled or disabled as expected.
+    QAction* action = view.findChild<QAction*>("rebroadcastAction");
+    QVERIFY(action != nullptr);
+    table->selectionModel()->select(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    action->setEnabled(expectDisabled);
+    table->customContextMenuRequested({});
+    QCOMPARE(action->isEnabled(), !expectDisabled);
+
+    QString msg_title;
+    QString msg_text;
+    unsigned int msg_style{0};
+    bool msg_emitted{false};
+    QMetaObject::Connection conn = QObject::connect(&view, &TransactionView::message, [&](const QString& title, const QString& text, unsigned int style) {
+        msg_title = title;
+        msg_text = text;
+        msg_style = style;
+        msg_emitted = true;
+    });
+
+    action->setEnabled(true);
+    QString confirm_text;
+    ConfirmRebroadcast(&confirm_text, cancel ? QMessageBox::Cancel : QMessageBox::Yes);
+    action->trigger();
+    QObject::disconnect(conn);
+
+    QVERIFY(confirm_text.contains(QString::fromStdString(txid.ToString())));
+    if (cancel) {
+        QVERIFY(!msg_emitted);
+    } else if (expectError.empty()) {
+        QVERIFY(msg_emitted);
+        QVERIFY2(msg_style == static_cast<unsigned int>(CClientUIInterface::MSG_INFORMATION), msg_text.toStdString().c_str());
+        QCOMPARE(msg_title, QString("Rebroadcast Succeeded"));
+        QVERIFY(msg_text.contains(QString::fromStdString(txid.ToString())));
+    } else {
+        QVERIFY(msg_emitted);
+        QVERIFY2(msg_style == static_cast<unsigned int>(CClientUIInterface::MSG_ERROR), msg_text.toStdString().c_str());
+        QCOMPARE(msg_title, QString("Rebroadcast Failed"));
+        QVERIFY2(msg_text.contains(QString::fromStdString(expectError)), msg_text.toStdString().c_str());
+    }
 }
 
 void CompareBalance(WalletModel& walletModel, CAmount expected_balance, QLabel* balance_label_to_check)
@@ -294,6 +363,36 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CWallet>& wallet)
     BumpFee(transactionView, txid2, /*expectDisabled=*/false, /*expectError=*/{}, /*cancel=*/true);
     BumpFee(transactionView, txid2, /*expectDisabled=*/false, /*expectError=*/{}, /*cancel=*/false);
     BumpFee(transactionView, txid2, /*expectDisabled=*/true, /*expectError=*/"already bumped", /*cancel=*/false);
+
+    // Call rebroadcast. Test canceled rebroadcast and passing rebroadcast on the bumped tx
+    // (which pays a non-zero fee and is in the mempool), mempool rejection on the 0-fee txid1,
+    // replaced tx, coinbase tx, and disabled broadcast.
+    Txid bumped_txid;
+    Txid coinbase_txid;
+    {
+        LOCK(wallet->cs_wallet);
+        const wallet::CWalletTx* wtx2 = wallet->GetWalletTx(txid2);
+        QVERIFY(wtx2 != nullptr);
+        QVERIFY(wtx2->m_replaced_by_txid.has_value());
+        bumped_txid = *wtx2->m_replaced_by_txid;
+        for (const auto& [txid, wtx] : wallet->mapWallet) {
+            if (wtx.IsCoinBase()) {
+                coinbase_txid = txid;
+                break;
+            }
+        }
+    }
+    QVERIFY(!bumped_txid.IsNull());
+    QVERIFY(!coinbase_txid.IsNull());
+    QVERIFY(FindTx(*transactionTableModel, bumped_txid).isValid());
+    RebroadcastTx(transactionView, bumped_txid, /*expectDisabled=*/false, /*expectError=*/{}, /*cancel=*/true);
+    RebroadcastTx(transactionView, bumped_txid, /*expectDisabled=*/false, /*expectError=*/{}, /*cancel=*/false);
+    RebroadcastTx(transactionView, txid1, /*expectDisabled=*/false, /*expectError=*/"min relay fee not met", /*cancel=*/false);
+    RebroadcastTx(transactionView, txid2, /*expectDisabled=*/true, /*expectError=*/"transaction is replaced by", /*cancel=*/false);
+    RebroadcastTx(transactionView, coinbase_txid, /*expectDisabled=*/true, /*expectError=*/"transaction is a coinbase", /*cancel=*/false);
+    wallet->SetBroadcastTransactions(false);
+    RebroadcastTx(transactionView, bumped_txid, /*expectDisabled=*/true, /*expectError=*/"Wallet broadcast is disabled", /*cancel=*/false);
+    wallet->SetBroadcastTransactions(true);
 
     // Check current balance on OverviewPage
     OverviewPage overviewPage(platformStyle.get());
