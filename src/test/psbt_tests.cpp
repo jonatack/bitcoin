@@ -6,6 +6,7 @@
 #include <key.h>
 #include <psbt.h>
 #include <script/descriptor.h>
+#include <script/interpreter.h>
 #include <script/script.h>
 #include <script/signingprovider.h>
 #include <script/solver.h>
@@ -68,6 +69,68 @@ BOOST_AUTO_TEST_CASE(psbt2_timelock_test)
     CheckTimeLock("cHNidP8BAgQCAAAAAQMEAAAAAAEEAQIBBQEBAfsEAgAAAAABDiAPdY2/vU2nwWyKMwnDyB4RAPVh6mRttbAXUsSF4b3enwEPBAEAAAAAAQ4gOhs7PIN9ZInqejHY5sfdUDwAG+8+BpWOdXSAjWjKeKUBDwQAAAAAAREEjI3EYgABAwhPkzV3AAAAAAEEFgAUCxNSys0Dz2qht/PI1jiGcbNKXhEA", 1657048460);
     CheckTimeLock("cHNidP8BAgQCAAAAAQMEAAAAAAEEAQIBBQEBAfsEAgAAAAABDiAPdY2/vU2nwWyKMwnDyB4RAPVh6mRttbAXUsSF4b3enwEPBAEAAAABEgQQJwAAAAEOIDobOzyDfWSJ6nox2ObH3VA8ABvvPgaVjnV0gI1oynilAQ8EAAAAAAERBIyNxGIAAQMIT5M1dwAAAAABBBYAFAsTUsrNA89qobfzyNY4hnGzSl4RAA==", std::nullopt);
     CheckTimeLock("cHNidP8BAgQCAAAAAQMEAAAAAAEEAQIBBQEBAfsEAgAAAAABDiA6Gzs8g31kiep6Mdjmx91QPAAb7z4GlY51dICNaMp4pQEPBAAAAAABEQSMjcRiAAEOIA91jb+9TafBbIozCcPIHhEA9WHqZG21sBdSxIXhvd6fAQ8EAQAAAAESBBAnAAAAAQMIT5M1dwAAAAABBBYAFAsTUsrNA89qobfzyNY4hnGzSl4RAA==", std::nullopt);
+}
+
+BOOST_AUTO_TEST_CASE(psbt_v0_addinput)
+{
+    FastRandomContext rng(/*fDeterministic=*/true);
+
+    CMutableTransaction mtx;
+    PartiallySignedTransaction psbt(mtx, /*version=*/0);
+    BOOST_CHECK_EQUAL(psbt.inputs.size(), 0U);
+
+    // Same PSBT version is required
+    uint256 txid;
+    rng.fillrand(MakeWritableByteSpan(txid));
+    PSBTInput psbtin_v2(/*psbt_version=*/2, Txid::FromUint256(txid), /*prev_out=*/0);
+    BOOST_CHECK(!psbt.AddInput(psbtin_v2));
+    BOOST_CHECK_EQUAL(psbt.inputs.size(), 0U);
+
+    // Adding a v0 input clears all signature and signing-session fields while preserving metadata
+    rng.fillrand(MakeWritableByteSpan(txid));
+    PSBTInput psbtin(/*psbt_version=*/0, Txid::FromUint256(txid), /*prev_out=*/0);
+    const CPubKey pubkey{GenerateRandomKey().GetPubKey()};
+    const CPubKey agg_pubkey{GenerateRandomKey().GetPubKey()};
+    const CPubKey part_pubkey{GenerateRandomKey().GetPubKey()};
+    const XOnlyPubKey xonly{pubkey};
+    uint256 leaf_hash;
+    rng.fillrand(MakeWritableByteSpan(leaf_hash));
+
+    psbtin.partial_sigs.emplace(pubkey.GetID(), SigPair{pubkey, std::vector<unsigned char>(71, 0x01)});
+    psbtin.final_script_sig << OP_1;
+    psbtin.final_script_witness = CScriptWitness{std::vector<std::vector<unsigned char>>{{0x01}}};
+    psbtin.m_tap_key_sig = std::vector<unsigned char>(64, 0xaa);
+    psbtin.m_tap_script_sigs.emplace(std::make_pair(xonly, leaf_hash), std::vector<unsigned char>(64, 0xbb));
+    psbtin.m_musig2_pubnonces[{agg_pubkey, leaf_hash}].emplace(part_pubkey, std::vector<uint8_t>(66, 0xcc));
+    psbtin.m_musig2_partial_sigs[{agg_pubkey, leaf_hash}].emplace(part_pubkey, uint256::ONE);
+
+    psbtin.witness_utxo = CTxOut{1000, CScript{} << OP_1};
+    psbtin.sighash_type = SIGHASH_ALL;
+    psbtin.m_tap_internal_key = xonly;
+    psbtin.m_musig2_participants.emplace(agg_pubkey, std::vector<CPubKey>{part_pubkey});
+
+    BOOST_REQUIRE(psbtin.HasSignatures());
+    BOOST_REQUIRE(psbt.AddInput(psbtin));
+    BOOST_REQUIRE_EQUAL(psbt.inputs.size(), 1U);
+
+    // Duplicates are not allowed
+    BOOST_CHECK(!psbt.AddInput(psbtin));
+    BOOST_CHECK_EQUAL(psbt.inputs.size(), 1U);
+
+    const PSBTInput& added = psbt.inputs[0];
+    BOOST_CHECK(!added.HasSignatures());
+    BOOST_CHECK(added.partial_sigs.empty());
+    BOOST_CHECK(added.final_script_sig.empty());
+    BOOST_CHECK(added.final_script_witness.empty());
+    BOOST_CHECK(added.m_tap_key_sig.empty());
+    BOOST_CHECK(added.m_tap_script_sigs.empty());
+    BOOST_CHECK(added.m_musig2_pubnonces.empty());
+    BOOST_CHECK(added.m_musig2_partial_sigs.empty());
+
+    BOOST_CHECK(added.witness_utxo == psbtin.witness_utxo);
+    BOOST_CHECK(added.sighash_type == SIGHASH_ALL);
+    BOOST_CHECK(added.m_tap_internal_key == xonly);
+    BOOST_CHECK(added.m_musig2_participants == psbtin.m_musig2_participants);
 }
 
 BOOST_AUTO_TEST_CASE(psbt2_addinput)
