@@ -28,9 +28,9 @@ class WalletBirthTimeTest(BitcoinTestFramework):
         self.log.info("Test birth time update during wallet rescan")
         node.setmocktime(int(time.time()))
 
-        BLOCK_TIME = 60 * 10 # 10 mins
+        BLOCK_TIME = 60 * 10  # 10 mins
         TX_CONFIRMATIONS = BLOCKS_TO_GENERATE = 20
-        AMOUNT_SENT = AMOUNT_RECEIVED = 2 # BTC
+        TX_AMOUNT = 2  # BTC
 
         # Fund miner wallet
         node.createwallet(wallet_name='miner')
@@ -41,15 +41,15 @@ class WalletBirthTimeTest(BitcoinTestFramework):
         # Fund address to test
         wallet_addr = miner_wallet.getnewaddress()
         addr_desc = miner_wallet.getaddressinfo(wallet_addr)["desc"]
-        tx_id = miner_wallet.sendtoaddress(wallet_addr, AMOUNT_SENT)
+        tx_id = miner_wallet.sendtoaddress(wallet_addr, TX_AMOUNT)
 
         # This wallet is not needed anymore, unload it here so that the following
         # block generations need not cause this wallet to process those notifications.
         miner_wallet.unloadwallet()
 
-        # Generate enough blocks to surpass the 2 hours rescan window the wallet has.
-        # 20 blocks (one every 10 mins) equals 3hrs 20mins from now till last block - 20 mins more than
-        # the start time of wallet to scan from while importing a descriptor with "now" timestamp.
+        # Generate 20 blocks spaced 10 mins apart so tip MTP (+2h20m) minus the 2h
+        # rescan window (TIMESTAMP_WINDOW) lands at +20m, excluding tx_id's block (~+0m)
+        # when importing the descriptor with timestamp="now".
         for _ in range(BLOCKS_TO_GENERATE):
             self.generate(node, 1)
             node.bumpmocktime(BLOCK_TIME)
@@ -61,16 +61,17 @@ class WalletBirthTimeTest(BitcoinTestFramework):
         assert 'birthtime' not in wallet_watch_only.getwalletinfo()
 
         # Import descriptor with timestamp=now
-        wallet_watch_only.importdescriptors([{"desc": addr_desc, "timestamp": "now"}])
+        import_res = wallet_watch_only.importdescriptors([{"desc": addr_desc, "timestamp": "now"}])
+        assert_equal(import_res[0]["success"], True)
         assert_equal(len(wallet_watch_only.listtransactions()), 0)
-        # As blocks were generated every 10 min, the chain MTP timestamp is (node.mocktime - 60 min).
-        assert_equal(wallet_watch_only.getwalletinfo()['birthtime'], node.mocktime - BLOCK_TIME * 6)
+        tip_mtp = node.getblockheader(node.getbestblockhash())['mediantime']
+        assert_equal(wallet_watch_only.getwalletinfo()['birthtime'], tip_mtp)
 
         # Rescan the wallet to detect the missing transaction
         wallet_watch_only.rescanblockchain()
 
         assert_equal(len(wallet_watch_only.listtransactions()), 1)
-        assert_equal(wallet_watch_only.getbalances()['mine']['trusted'], AMOUNT_RECEIVED)
+        assert_equal(wallet_watch_only.getbalances()['mine']['trusted'], TX_AMOUNT)
 
         tx_info = wallet_watch_only.gettransaction(tx_id)
         assert_equal(tx_info['confirmations'], TX_CONFIRMATIONS)
@@ -78,7 +79,9 @@ class WalletBirthTimeTest(BitcoinTestFramework):
         assert_equal(wallet_watch_only.getwalletinfo()['birthtime'], tx_info['time'])
 
         wallet_watch_only.unloadwallet()
-        # Reload the wallet to verify it reconstructs the birth time from the saved transaction.
+        # Reload the wallet to verify CWallet::LoadToWallet reconstructs the birth time
+        # from the saved transaction (confirmations stay intact on a plain reload since
+        # the block index is already present, so birthtime is the load-path check here).
         node.loadwallet('watch_only')
         wallet_watch_only = node.get_wallet_rpc('watch_only')
         assert_equal(wallet_watch_only.gettransaction(tx_id)['confirmations'], TX_CONFIRMATIONS)
