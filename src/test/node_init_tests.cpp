@@ -54,14 +54,16 @@ BOOST_AUTO_TEST_CASE(init_test)
     LogInstance().DisconnectTestLogger();
     m_node.args->SetConfigFilePath({});
 
-    // Prevent the test from trying to listen on ports 8332 and 8333.
+    // Prevent the test from trying to listen on ports 8332 and 8333 or connect to Tor control port 9051.
     m_node.args->ForceSetArg("-server", "0");
     m_node.args->ForceSetArg("-listen", "0");
+    m_node.args->ForceSetArg("-listenonion", "0");
 
     // Run through initialization and shutdown code.
     TestInit init{m_node};
     BOOST_CHECK(AppInitInterfaces(m_node));
     BOOST_CHECK(AppInitMain(m_node));
+    BOOST_CHECK(!m_node.tor_controller);
     Interrupt(m_node);
 
     // Model a block update left queued after the scheduler stops during shutdown
