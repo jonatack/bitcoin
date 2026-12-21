@@ -110,6 +110,9 @@ std::unique_ptr<CBlockTemplate> BlockTemplateManager::WaitAndCreateNewBlock(
     const BlockCreateOptions& create_options,
     bool& interrupt_wait)
 {
+    Assume(wait_options.timeout >= 0ms); // No internal callers should use a negative or NaN timeout
+    const MillisecondsDouble timeout{wait_options.timeout >= 0ms ? wait_options.timeout : 0ms};
+
     // Delay calculating the current template fees, just in case a new block
     // comes in before the next tick.
     CAmount current_fees = -1;
@@ -117,7 +120,7 @@ std::unique_ptr<CBlockTemplate> BlockTemplateManager::WaitAndCreateNewBlock(
     // Alternate waiting for a new tip and checking if fees have risen.
     // The latter check is expensive so we only run it once per second.
     auto now{SteadyClock::now()};
-    const auto deadline = now + wait_options.timeout;
+    const auto deadline = now + timeout;
     const MillisecondsDouble tick{1000};
     const bool allow_min_difficulty{m_chainman.GetParams().GetConsensus().fPowAllowMinDifficultyBlocks};
 
@@ -230,8 +233,8 @@ std::optional<BlockRef> BlockTemplateManager::WaitTipChanged(const uint256& curr
 
 std::optional<BlockRef> BlockTemplateManager::WaitTipChanged(const uint256& current_tip, MillisecondsDouble& timeout, bool& interrupt)
 {
-    Assume(timeout >= 0ms); // No internal callers should use a negative timeout
-    if (timeout < 0ms) timeout = 0ms;
+    Assume(timeout >= 0ms); // No internal callers should use a negative or NaN timeout
+    if (!(timeout >= 0ms)) timeout = 0ms;
     if (timeout > std::chrono::years{100}) timeout = std::chrono::years{100}; // Upper bound to avoid UB in std::chrono
     auto deadline{std::chrono::steady_clock::now() + timeout};
     {
