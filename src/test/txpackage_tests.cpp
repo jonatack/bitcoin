@@ -15,9 +15,9 @@
 #include <test/util/random.h>
 #include <test/util/script.h>
 #include <test/util/setup_common.h>
+#include <test/util/txmempool.h>
 #include <util/strencodings.h>
 #include <util/translation.h>
-#include <test/util/txmempool.h>
 #include <validation.h>
 
 #include <boost/test/unit_test.hpp>
@@ -1225,39 +1225,100 @@ BOOST_AUTO_TEST_CASE(package_rbf_tests)
 BOOST_AUTO_TEST_CASE(package_trim_tests)
 {
     LOCK(::cs_main);
-    // Package transactions submitted together and evicted when AcceptPackage() limits the mempool size
-    // at the end are TX_RECONSIDERABLE, with the package's fee information. The mempool has no room, so
-    // everything is evicted.
-    CTxMemPool::Options opts{MemPoolOptionsForTest(m_node)};
-    opts.max_size_bytes = 0;
-    bilingual_str error;
-    CTxMemPool pool{std::move(opts), error};
-    BOOST_REQUIRE(error.empty());
-
-    // The parent pays no fee, so it can only be accepted with its child.
-    CKey parent_key{GenerateRandomKey()};
-    const CAmount child_fee{2000};
-    const auto tx_parent{MakeTransactionRef(CreateValidMempoolTransaction(m_coinbase_txns[0], /*input_vout=*/0, /*input_height=*/0, coinbaseKey,
-                                                                          GetScriptForDestination(WitnessV0KeyHash(parent_key.GetPubKey())),
-                                                                          m_coinbase_txns[0]->vout[0].nValue, /*submit=*/false))};
-    const auto tx_child{MakeTransactionRef(CreateValidMempoolTransaction(tx_parent, /*input_vout=*/0, /*input_height=*/101, parent_key,
-                                                                         GetScriptForDestination(WitnessV0KeyHash(GenerateRandomKey().GetPubKey())),
-                                                                         tx_parent->vout[0].nValue - child_fee, /*submit=*/false))};
-    const Package package{tx_parent, tx_child};
-    const auto result{ProcessNewPackage(m_node.chainman->ActiveChainstate(), pool, package, /*test_accept=*/false, /*client_maxfeerate=*/{})};
-    if (auto err{CheckPackageMempoolAcceptResult(package, result, /*expect_valid=*/false, &pool)}) {
-        BOOST_ERROR(err.value());
-    }
-    BOOST_CHECK(result.m_state.IsInvalid());
-    BOOST_CHECK_EQUAL(pool.size(), 0);
-
-    const CFeeRate package_feerate(child_fee, GetVirtualTransactionSize(*tx_parent) + GetVirtualTransactionSize(*tx_child));
-    for (const auto& tx : package) {
+    // Package transactions evicted when AcceptPackage() limits the mempool size at the end are
+    // TX_RECONSIDERABLE, with their effective fee information. Each subtest uses a mempool with
+    // no room so everything is evicted.
+    auto make_zero_size_opts = [&]() {
+        CTxMemPool::Options opts{MemPoolOptionsForTest(m_node)};
+        opts.max_size_bytes = 0;
+        return opts;
+    };
+    auto check_trimmed_tx = [](const PackageMempoolAcceptResult& result, const CTransactionRef& tx,
+                               const CFeeRate& expected_feerate, const std::vector<Wtxid>& expected_wtxids) {
         const auto& tx_result{result.m_tx_results.at(tx->GetWitnessHash())};
         BOOST_CHECK_EQUAL(tx_result.m_state.GetResult(), TxValidationResult::TX_RECONSIDERABLE);
         BOOST_CHECK_EQUAL(tx_result.m_state.GetRejectReason(), "mempool full");
-        BOOST_CHECK(tx_result.m_effective_feerate == package_feerate);
-        BOOST_CHECK(tx_result.m_wtxids_fee_calculations == std::vector<Wtxid>({tx_parent->GetWitnessHash(), tx_child->GetWitnessHash()}));
+        BOOST_CHECK(tx_result.m_effective_feerate == expected_feerate);
+        BOOST_CHECK(tx_result.m_wtxids_fee_calculations == expected_wtxids);
+    };
+
+    // 1. Package transactions submitted together (multi-tx subpackage): parent pays no fee, so it
+    // can only be accepted with its child.
+    {
+        bilingual_str error;
+        CTxMemPool pool{make_zero_size_opts(), error};
+        BOOST_REQUIRE(error.empty());
+
+        CKey parent_key{GenerateRandomKey()};
+        const CAmount child_fee{2000};
+        const auto tx_parent{MakeTransactionRef(CreateValidMempoolTransaction(m_coinbase_txns[0], /*input_vout=*/0, /*input_height=*/0, coinbaseKey,
+                                                                              GetScriptForDestination(WitnessV0KeyHash(parent_key.GetPubKey())),
+                                                                              m_coinbase_txns[0]->vout[0].nValue, /*submit=*/false))};
+        const auto tx_child{MakeTransactionRef(CreateValidMempoolTransaction(tx_parent, /*input_vout=*/0, /*input_height=*/101, parent_key,
+                                                                             GetScriptForDestination(WitnessV0KeyHash(GenerateRandomKey().GetPubKey())),
+                                                                             tx_parent->vout[0].nValue - child_fee, /*submit=*/false))};
+        const Package package{tx_parent, tx_child};
+        const auto result{ProcessNewPackage(m_node.chainman->ActiveChainstate(), pool, package, /*test_accept=*/false, /*client_maxfeerate=*/{})};
+        if (auto err{CheckPackageMempoolAcceptResult(package, result, /*expect_valid=*/false, &pool)}) {
+            BOOST_ERROR(err.value());
+        }
+        BOOST_CHECK(result.m_state.IsInvalid());
+        BOOST_CHECK_EQUAL(pool.size(), 0);
+
+        const CFeeRate package_feerate(child_fee, GetVirtualTransactionSize(*tx_parent) + GetVirtualTransactionSize(*tx_child));
+        const std::vector<Wtxid> package_wtxids{tx_parent->GetWitnessHash(), tx_child->GetWitnessHash()};
+        for (const auto& tx : package) {
+            check_trimmed_tx(result, tx, package_feerate, package_wtxids);
+        }
+    }
+
+    // 2. Single-transaction package accepted individually and evicted by the final trim.
+    {
+        bilingual_str error;
+        CTxMemPool pool{make_zero_size_opts(), error};
+        BOOST_REQUIRE(error.empty());
+
+        const CAmount single_fee{1000};
+        const auto tx_single{MakeTransactionRef(CreateValidMempoolTransaction(m_coinbase_txns[0], /*input_vout=*/0, /*input_height=*/0, coinbaseKey,
+                                                                              GetScriptForDestination(WitnessV0KeyHash(GenerateRandomKey().GetPubKey())),
+                                                                              m_coinbase_txns[0]->vout[0].nValue - single_fee, /*submit=*/false))};
+        const Package package{tx_single};
+        const auto result{ProcessNewPackage(m_node.chainman->ActiveChainstate(), pool, package, /*test_accept=*/false, /*client_maxfeerate=*/{})};
+        if (auto err{CheckPackageMempoolAcceptResult(package, result, /*expect_valid=*/false, &pool)}) {
+            BOOST_ERROR(err.value());
+        }
+        BOOST_CHECK(result.m_state.IsInvalid());
+        BOOST_CHECK_EQUAL(pool.size(), 0);
+
+        const CFeeRate single_feerate(single_fee, GetVirtualTransactionSize(*tx_single));
+        check_trimmed_tx(result, tx_single, single_feerate, {tx_single->GetWitnessHash()});
+    }
+
+    // 3. Multi-transaction package where both transactions pass individually and are evicted by the final trim.
+    {
+        bilingual_str error;
+        CTxMemPool pool{make_zero_size_opts(), error};
+        BOOST_REQUIRE(error.empty());
+
+        CKey parent_key{GenerateRandomKey()};
+        const CAmount parent_fee{1000};
+        const CAmount child_fee{1500};
+        const auto tx_parent{MakeTransactionRef(CreateValidMempoolTransaction(m_coinbase_txns[0], /*input_vout=*/0, /*input_height=*/0, coinbaseKey,
+                                                                              GetScriptForDestination(WitnessV0KeyHash(parent_key.GetPubKey())),
+                                                                              m_coinbase_txns[0]->vout[0].nValue - parent_fee, /*submit=*/false))};
+        const auto tx_child{MakeTransactionRef(CreateValidMempoolTransaction(tx_parent, /*input_vout=*/0, /*input_height=*/101, parent_key,
+                                                                             GetScriptForDestination(WitnessV0KeyHash(GenerateRandomKey().GetPubKey())),
+                                                                             tx_parent->vout[0].nValue - child_fee, /*submit=*/false))};
+        const Package package{tx_parent, tx_child};
+        const auto result{ProcessNewPackage(m_node.chainman->ActiveChainstate(), pool, package, /*test_accept=*/false, /*client_maxfeerate=*/{})};
+        if (auto err{CheckPackageMempoolAcceptResult(package, result, /*expect_valid=*/false, &pool)}) {
+            BOOST_ERROR(err.value());
+        }
+        BOOST_CHECK(result.m_state.IsInvalid());
+        BOOST_CHECK_EQUAL(pool.size(), 0);
+
+        check_trimmed_tx(result, tx_parent, CFeeRate(parent_fee, GetVirtualTransactionSize(*tx_parent)), {tx_parent->GetWitnessHash()});
+        check_trimmed_tx(result, tx_child, CFeeRate(child_fee, GetVirtualTransactionSize(*tx_child)), {tx_child->GetWitnessHash()});
     }
 }
 BOOST_AUTO_TEST_SUITE_END()
