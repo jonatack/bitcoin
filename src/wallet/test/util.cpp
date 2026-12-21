@@ -87,6 +87,7 @@ std::shared_ptr<CWallet> TestCreateWallet(WalletContext& context)
     DatabaseOptions options;
     options.require_create = true;
     options.create_flags = WALLET_FLAG_DESCRIPTORS;
+    ReadDatabaseArgs(*Assert(context.args), options);
     DatabaseStatus status;
     bilingual_str error;
     auto database = MakeWalletDatabase("", options, status, error);
@@ -110,6 +111,7 @@ std::shared_ptr<CWallet> TestLoadWallet(WalletContext& context)
 {
     DatabaseOptions options;
     options.require_existing = true;
+    ReadDatabaseArgs(*Assert(context.args), options);
     DatabaseStatus status;
     bilingual_str error;
     auto database = MakeWalletDatabase("", options, status, error);
