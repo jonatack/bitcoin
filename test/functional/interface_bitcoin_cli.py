@@ -325,6 +325,7 @@ class TestBitcoinCli(BitcoinTestFramework):
             cli_get_info_string = self.nodes[0].cli('-getinfo').send_cli()
             cli_get_info = cli_get_info_string_to_dict(cli_get_info_string)
             assert 'Balance' not in cli_get_info
+            assert_equal(set(cli_get_info['Balances'].keys()), set(wallets))
             for k, v in zip(wallets, amounts):
                 assert_equal(Decimal(cli_get_info['Balances'][k]), v)
 
@@ -335,9 +336,9 @@ class TestBitcoinCli(BitcoinTestFramework):
             cli_get_info = cli_get_info_string_to_dict(cli_get_info_string)
             assert 'Balance' not in cli_get_info
             assert 'Balances' in cli_get_info_string
+            assert_equal(set(cli_get_info['Balances'].keys()), set(wallets[1:]))
             for k, v in zip(wallets[1:], amounts[1:]):
                 assert_equal(Decimal(cli_get_info['Balances'][k]), v)
-            assert wallets[0] not in cli_get_info['Balances']
 
             self.log.info("Test -getinfo after unloading all wallets except a non-default one returns its balance")
             self.nodes[0].unloadwallet(wallets[2])
