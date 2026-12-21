@@ -333,6 +333,9 @@ class MiniWallet:
 
         if target_vsize:
             self._bulk_tx(tx, target_vsize)
+            if self._mode == MiniWalletMode.RAW_P2PK:
+                # Re-sign after appending the padding output; fixed_length=True preserves vsize.
+                self.sign_tx(tx)
 
         txid = tx.txid_hex
         return {
