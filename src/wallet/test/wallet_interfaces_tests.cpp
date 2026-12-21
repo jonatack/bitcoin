@@ -5,6 +5,7 @@
 #include <interfaces/wallet.h>
 #include <key_io.h>
 #include <test/util/setup_common.h>
+#include <test/util/time.h>
 #include <wallet/context.h>
 #include <wallet/test/util.h>
 #include <wallet/wallet.h>
@@ -14,7 +15,17 @@
 
 namespace wallet {
 
-BOOST_FIXTURE_TEST_SUITE(wallet_interfaces_tests, BasicTestingSetup)
+namespace {
+struct WalletInterfacesTestingSetup : BasicTestingSetup {
+    WalletInterfacesTestingSetup()
+    {
+        m_args.ForceSetArg("-keypool", "1");
+        m_args.ForceSetArg("-unsafesqlitesync", "1");
+    }
+};
+} // namespace
+
+BOOST_FIXTURE_TEST_SUITE(wallet_interfaces_tests, WalletInterfacesTestingSetup)
 
 BOOST_AUTO_TEST_CASE(addhdkey)
 {
@@ -64,6 +75,7 @@ BOOST_AUTO_TEST_CASE(addhdkey_with_malformed_key)
 
 BOOST_AUTO_TEST_CASE(addhdkey_wallet_locked)
 {
+    FakeNodeClock clock; // Frozen time makes EncryptMasterKey use the default KDF iteration count
     WalletContext context;
     context.args = &m_args;
     auto wallet = TestCreateWallet(context);

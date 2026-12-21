@@ -552,6 +552,7 @@ BOOST_FIXTURE_TEST_CASE(scan_for_wallet_transactions_missing_filter, TestChain10
 //! mid-chain start - with cs_wallet held.
 BOOST_FIXTURE_TEST_CASE(scan_for_wallet_transactions_attach_chain, TestChain100Setup)
 {
+    m_args.ForceSetArg("-keypool", "1");
     // Do not wait for sqlite to flush data to disk to improve performance
     m_args.ForceSetArg("-unsafesqlitesync", "1");
 
