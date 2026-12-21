@@ -72,6 +72,85 @@ static void TestDescriptor(const Descriptor& desc, FlatSigningProvider& sig_prov
     assert((max_key_expr == 0 && key_count == 0) || max_key_expr + 1 == key_count);
 }
 
+/** Test a successfully parsed standalone PubkeyProvider. */
+static void TestPubkeyProvider(const PubkeyProvider& provider, const FlatSigningProvider& sig_provider, std::string& dummy, std::optional<bool>& is_ranged, std::optional<bool>& is_bip32, std::optional<size_t>& key_count)
+{
+    if (is_ranged.has_value()) {
+        assert(provider.IsRange() == *is_ranged);
+    } else {
+        is_ranged = provider.IsRange();
+    }
+    if (is_bip32.has_value()) {
+        assert(provider.IsBIP32() == *is_bip32);
+    } else {
+        is_bip32 = provider.IsBIP32();
+    }
+    if (key_count.has_value()) {
+        assert(provider.GetKeyCount() == *key_count);
+    } else {
+        key_count = provider.GetKeyCount();
+    }
+
+    const size_t size{provider.GetSize()};
+    assert(size == 32 || size == 33);
+    (void)provider.GetRootPubKey();
+    (void)provider.GetRootExtPubKey();
+    (void)provider.GetOriginInfo();
+    (void)provider.CanSelfExpand();
+
+    const std::string pub_str{provider.ToString(PubkeyProvider::StringType::PUBLIC)};
+    (void)provider.ToString(PubkeyProvider::StringType::CANONICAL);
+    (void)provider.ToString(PubkeyProvider::StringType::COMPAT);
+    const bool to_priv{provider.ToPrivateString(sig_provider, dummy)};
+    const bool have_priv{provider.HavePrivateKeys(sig_provider)};
+    if (have_priv) {
+        assert(!sig_provider.keys.empty());
+        assert(to_priv);
+    }
+    (void)provider.ToNormalizedString(sig_provider, dummy);
+
+    DescriptorCache cache;
+    FlatSigningProvider out;
+    (void)provider.GetPubKey(0, sig_provider, out, /*read_cache=*/nullptr, /*write_cache=*/&cache);
+    (void)provider.GetPubKey(0, sig_provider, out, /*read_cache=*/&cache, /*write_cache=*/nullptr);
+    provider.GetPrivKey(0, sig_provider, out);
+
+    const auto cloned{provider.Clone()};
+    assert(cloned);
+    assert(cloned->ToString(PubkeyProvider::StringType::PUBLIC) == pub_str);
+    assert(cloned->GetOriginInfo() == provider.GetOriginInfo());
+
+    // Round-trip public serialization through ParsePubkey()
+    FlatSigningProvider rt_provider;
+    std::string rt_error;
+    const auto rt_providers{ParsePubkey(pub_str, rt_provider, rt_error)};
+    assert(rt_providers.size() == 1);
+    assert(rt_provider.keys.empty());
+    assert(rt_providers.front()->ToString(PubkeyProvider::StringType::PUBLIC) == pub_str);
+    assert(rt_providers.front()->GetOriginInfo() == provider.GetOriginInfo());
+}
+
+/** Fuzz standalone ParsePubkey() on an arbitrary key expression string. */
+static void TestParsePubkey(std::string_view expr)
+{
+    FlatSigningProvider sig_provider;
+    std::string error;
+    const auto providers{ParsePubkey(expr, sig_provider, error)};
+    if (providers.empty()) {
+        assert(sig_provider.keys.empty());
+        assert(!error.empty());
+        return;
+    }
+    std::optional<bool> is_ranged;
+    std::optional<bool> is_bip32;
+    std::optional<size_t> key_count;
+    std::string dummy;
+    for (const auto& p : providers) {
+        assert(p);
+        TestPubkeyProvider(*p, sig_provider, dummy, is_ranged, is_bip32, key_count);
+    }
+}
+
 void initialize_descriptor_parse()
 {
     static ECC_Context ecc_context{};
@@ -98,6 +177,7 @@ FUZZ_TARGET(mocked_descriptor_parse, .init = initialize_mocked_descriptor_parse)
             assert(d);
             TestDescriptor(*d, signing_provider, error, is_ranged, is_solvable);
         }
+        TestParsePubkey(*descriptor);
     }
 }
 
@@ -117,4 +197,5 @@ FUZZ_TARGET(descriptor_parse, .init = initialize_descriptor_parse)
             TestDescriptor(*d, signing_provider, error, is_ranged, is_solvable);
         }
     }
+    TestParsePubkey(descriptor);
 }

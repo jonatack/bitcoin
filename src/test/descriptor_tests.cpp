@@ -1352,7 +1352,7 @@ BOOST_AUTO_TEST_CASE(descriptor_test)
     CheckUnparsable("tr(musig(xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc/<0;1>,xpub68NZiKmJWnxxS6aaHmn81bvJeTESw724CRDs6HbuccFQN9Ku14VQrADWgqbhhTHBaohPX4CjNLf9fq9MYo6oDaPPLPxSb7gwQN3ih19Zm4Y/<2;3>)/<3;4>)","tr(musig(xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL/<0;1>,xpub68NZiKmJWnxxS6aaHmn81bvJeTESw724CRDs6HbuccFQN9Ku14VQrADWgqbhhTHBaohPX4CjNLf9fq9MYo6oDaPPLPxSb7gwQN3ih19Zm4Y/<2;3>)/<3;4>)", "tr(): musig(): Cannot have multipath participant keys if musig() is also multipath");
     CheckUnparsable("tr(musig()/0)", "tr(musig()/0)", "tr(): musig(): Must contain key expressions");
     CheckUnparsable("tr(musig(xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc/*,xpub68NZiKmJWnxxS6aaHmn81bvJeTESw724CRDs6HbuccFQN9Ku14VQrADWgqbhhTHBaohPX4CjNLf9fq9MYo6oDaPPLPxSb7gwQN3ih19Zm4Y/*)/0)","tr(musig(xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL/*,xpub68NZiKmJWnxxS6aaHmn81bvJeTESw724CRDs6HbuccFQN9Ku14VQrADWgqbhhTHBaohPX4CjNLf9fq9MYo6oDaPPLPxSb7gwQN3ih19Zm4Y/*)/0)", "tr(): musig(): Cannot have ranged participant keys if musig() also has derivation");
-    CheckUnparsable("","rawtr(musig(02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9,03dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659)unexpected_chars)","rawtr(): Unexpected characters after musig() expression");
+    CheckUnparsable("rawtr(musig(KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU74sHUHy8S,03dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659)unexpected_chars)", "rawtr(musig(02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9,03dff1d77f2a671c5f36183726db2341be58feae1da2deced843240f7b502ba659)unexpected_chars)", "rawtr(): Unexpected characters after musig() expression");
 
     // Fuzzer crash test cases
     CheckUnparsable("pk(musig(dd}uue/00/)k(", "pk(musig(dd}uue/00/)k(", "'pk(musig(dd}uue/00/)k(' is not a valid descriptor function");
@@ -1448,13 +1448,56 @@ BOOST_AUTO_TEST_CASE(parse_pubkey_raw_keys)
 BOOST_AUTO_TEST_CASE(parse_pubkey_musig)
 {
     const std::string xpub{"xpub6ERApfZwUNrhLCkDtcHTcxd75RbzS1ed54G1LkBUHQVHQKqhMkhgbmJbZRkrgZw4koxb5JaHWkY4ALHY2grBGRjaDMzQLcgJvLJuZZvRcEL"};
+    const std::string xprv{"xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc"};
     const std::string xpub2{"xpub68NZiKmJWnxxS6aaHmn81bvJeTESw724CRDs6HbuccFQN9Ku14VQrADWgqbhhTHBaohPX4CjNLf9fq9MYo6oDaPPLPxSb7gwQN3ih19Zm4Y"};
+    const std::string xprv2{"xprv9uPDJpEQgRQfDcW7BkF7eTya6RPxXeJCqCJGHuCJ4GiRVLzkTXBAJMu2qaMWPrS7AANYqdq6vcBcBUdJCVVFceUvJFjaPdGZ2y9WACViL4L"};
     const std::string pubkey{"03a34b99f22c790c4e36b2b3c2c35a36db06226e41c692fc82b8b56ac1c540c5bd"};
+    const std::string pubkey2{"02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"};
+    const std::string wif{"L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1"};
     const std::string musig{"musig(" + xpub + "," + xpub2 + ")"};
+    const std::string musig_prv{"musig(" + xprv + "," + xprv2 + ")"};
     const std::string mixed_musig{"musig(" + xpub + "," + pubkey + ")"};
 
     CheckParsePubkey(musig, musig, BIP32_KEY, /*expected_key_count=*/3);
+    CheckParsePubkey(musig_prv, musig, BIP32_KEY, /*expected_key_count=*/3);
     CheckParsePubkey(mixed_musig, mixed_musig, DEFAULT, /*expected_key_count=*/3);
+    // Derived and ranged musig()
+    CheckParsePubkey(musig_prv + "/0/*", musig + "/0/*", BIP32_KEY | RANGE, /*expected_key_count=*/3);
+    CheckParsePubkey("musig(" + xprv + "/*," + xprv2 + "/*)", "musig(" + xpub + "/*," + xpub2 + "/*)", BIP32_KEY | RANGE, /*expected_key_count=*/3);
+    // WIF inside musig() uses MUSIG context and serializes as 33-byte compressed pubkey
+    CheckParsePubkey("musig(" + wif + "," + pubkey2 + ")", "musig(" + pubkey + "," + pubkey2 + ")", DEFAULT, /*expected_key_count=*/3);
+
+    // HavePrivateKeys() requires all participants to have private keys, whereas keys.keys
+    // and ToPrivateString() reflect any private participant.
+    {
+        FlatSigningProvider keys;
+        std::string error;
+        const auto all_prv{ParsePubkey(musig_prv, keys, error)};
+        BOOST_REQUIRE_MESSAGE(all_prv.size() == 1, error);
+        BOOST_CHECK(!keys.keys.empty());
+        BOOST_CHECK(all_prv.front()->HavePrivateKeys(keys));
+    }
+    {
+        const std::string partial_prv{"musig(" + xprv + "," + xpub2 + ")"};
+        FlatSigningProvider keys;
+        std::string error;
+        const auto providers{ParsePubkey(partial_prv, keys, error)};
+        BOOST_REQUIRE_MESSAGE(providers.size() == 1, error);
+        BOOST_CHECK(!keys.keys.empty());
+        BOOST_CHECK(!providers.front()->HavePrivateKeys(keys));
+        std::string priv_str;
+        BOOST_CHECK(providers.front()->ToPrivateString(keys, priv_str));
+        BOOST_CHECK_EQUAL(priv_str, partial_prv);
+    }
+
+    // GetOriginInfo() on musig() does not include participant origins
+    {
+        FlatSigningProvider keys;
+        std::string error;
+        const auto providers{ParsePubkey("musig([deadbeef/0h]" + xpub + ",[cafebabe/1h]" + xpub2 + ")", keys, error)};
+        BOOST_REQUIRE_MESSAGE(providers.size() == 1, error);
+        BOOST_CHECK(!providers.front()->GetOriginInfo().has_value());
+    }
 }
 
 BOOST_AUTO_TEST_CASE(parse_pubkey_multipath)
@@ -1470,6 +1513,10 @@ BOOST_AUTO_TEST_CASE(parse_pubkey_multipath)
         BOOST_CHECK(providers[i]->IsBIP32());
         BOOST_CHECK(providers[i]->IsRange());
         BOOST_CHECK_EQUAL(providers[i]->ToString(PubkeyProvider::StringType::PUBLIC), xpub_with_origin + strprintf("/%d/*", i));
+        const auto info{providers[i]->GetOriginInfo()};
+        BOOST_REQUIRE(info.has_value());
+        BOOST_CHECK_EQUAL(HexStr(info->fingerprint), "deadbeef");
+        BOOST_CHECK(info->path == std::vector<uint32_t>({0x80000000, 0x80000000, 0}));
     }
 }
 
@@ -1477,11 +1524,23 @@ BOOST_AUTO_TEST_CASE(parse_pubkey_invalid_keys)
 {
     const std::string xprv{"xprvA1RpRA33e1JQ7ifknakTFpgNXPmW2YvmhqLQYMmrj4xJXXWYpDPS3xz7iAxn8L39njGVyuoseXzU6rcxFLJ8HFsTjSyQbLYnMpCqE2VbFWc"};
     const std::string xpub2{"xpub68NZiKmJWnxxS6aaHmn81bvJeTESw724CRDs6HbuccFQN9Ku14VQrADWgqbhhTHBaohPX4CjNLf9fq9MYo6oDaPPLPxSb7gwQN3ih19Zm4Y"};
+    const std::string pubkey{"03a34b99f22c790c4e36b2b3c2c35a36db06226e41c692fc82b8b56ac1c540c5bd"};
+    const std::string pubkey2{"02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"};
+    const std::string xonly{"a34b99f22c790c4e36b2b3c2c35a36db06226e41c692fc82b8b56ac1c540c5bd"};
     const std::string wif{"L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY1"};
 
     CheckUnparsablePubkey("04a34b99f22c790c4e36b2b3c2c35a36db06226e41c692fc82b8b56ac1c540c5bd5b8dec5235a0fa8722476c7709c02559e3aa73aa03918ba2d492eea75abea235", "Uncompressed keys are not allowed");
     CheckUnparsablePubkey("5KYZdUEo39z3FPrtuX2QbbwGnNP5zTd7yyr2SC1j299sBCnWjss", "Uncompressed keys are not allowed");
     CheckUnparsablePubkey("L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY2", "key 'L4rK1yDtCWekvXuE6oXD9jCYfFNV2cWRpVuPLBcCU2z8TrisoyY2' is not valid");
+    CheckUnparsablePubkey("07a34b99f22c790c4e36b2b3c2c35a36db06226e41c692fc82b8b56ac1c540c5bd5b8dec5235a0fa8722476c7709c02559e3aa73aa03918ba2d492eea75abea235", "Hybrid public keys are not allowed");
+    CheckUnparsablePubkey("", "No key provided");
+    CheckUnparsablePubkey(" " + pubkey, "Key ' " + pubkey + "' is invalid due to whitespace");
+    CheckUnparsablePubkey(pubkey + " ", "Key '" + pubkey + " ' is invalid due to whitespace");
+    CheckUnparsablePubkey("tr(" + pubkey + ")", "key 'tr(" + pubkey + ")' is not valid");
+    CheckUnparsablePubkey("musig(" + pubkey + "," + pubkey2 + ")unexpected_chars", "Unexpected characters after musig() expression");
+    CheckUnparsablePubkey("musig(" + xonly + "," + pubkey2 + ")", "musig(): Pubkey '" + xonly + "' is invalid");
+    const std::string with_nul{pubkey.substr(0, 10) + '\0' + pubkey.substr(11)};
+    CheckUnparsablePubkey(with_nul, "key '" + with_nul + "' is not valid");
 
     // Failed musig() parses after a valid private participant must not mutate out
     CheckUnparsablePubkey("musig(" + xprv + ",invalid)", "musig(): key 'invalid' is not valid");
