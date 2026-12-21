@@ -579,13 +579,14 @@ public:
             if (it_peer == m_index.get<ByPeer>().end()) {
                 it_peer = m_index.get<ByPeer>().find(ByPeerView{peer, true, txhash});
             }
-            // Already deleted, along with all other announcements for this txhash, when an earlier one was the last
-            // non-COMPLETED announcement.
-            if (it_peer == m_index.get<ByPeer>().end()) continue;
+            assert(it_peer != m_index.get<ByPeer>().end());
             // As in DisconnectedPeer: make it COMPLETED first (which selects the next best CANDIDATE if needed, or
             // deletes all announcements for this txhash if no non-COMPLETED ones are left), then delete it.
             if (MakeCompleted(m_index.project<ByTxHash>(it_peer))) {
                 Erase<ByPeer>(it_peer);
+            } else {
+                // MakeCompleted deleted all remaining announcements for this txhash.
+                break;
             }
         }
     }

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <vector>
 
 #include <boost/test/unit_test.hpp>
@@ -587,55 +588,120 @@ void TxRequestTest::BuildWtxidTest(Scenario& scenario, int config)
 }
 
 /** Add to scenario a test that verifies that forgetting a txid or a wtxid only deletes announcements of that type,
- *  when both a txid and a wtxid with the same hash are announced.
+ *  when both a txid and a wtxid with the same hash are announced, including multi-peer and COMPLETED purge cases.
  *
- *  config is an integer in [0, 4) inclusive, and selects the variant of the test used.
+ *  config is an integer in [0, 16) inclusive, and selects the variant of the test used.
  */
 void TxRequestTest::BuildTypedForgetTest(Scenario& scenario, int config)
 {
     scenario.SetTestName(strprintf("TypedForget(config=%i)", config));
 
-    auto peerT = scenario.NewPeer();
-    auto peerW = scenario.NewPeer();
     const bool forget_wtxid = config & 1;
-    // The announcement to be forgotten has priority, so forgetting it must hand the selection to the other one.
-    auto txhash = forget_wtxid ? scenario.NewTxHash({{peerW, peerT}}) : scenario.NewTxHash({{peerT, peerW}});
+    const bool request_first = (config >> 1) & 1;
+    const bool extra_forgotten = (config >> 2) & 1;
+    const bool kept_completed = (config >> 3) & 1;
+
+    const NodeId peer_f1 = scenario.NewPeer();
+    const std::optional<NodeId> peer_f2 = extra_forgotten ? std::optional<NodeId>{scenario.NewPeer()} : std::nullopt;
+    const NodeId peer_kept = scenario.NewPeer();
+
+    // Constrain priorities so peer selection order is deterministic.
+    std::vector<NodeId> order;
+    if (kept_completed) {
+        order.push_back(peer_kept);
+        order.push_back(peer_f1);
+        if (peer_f2) order.push_back(*peer_f2);
+    } else {
+        order.push_back(peer_f1);
+        if (peer_f2) order.push_back(*peer_f2);
+        order.push_back(peer_kept);
+    }
+    const uint256 txhash = scenario.NewTxHash({order});
     const GenTxid txid{Txid::FromUint256(txhash)};
     const GenTxid wtxid{Wtxid::FromUint256(txhash)};
     const GenTxid forgotten = forget_wtxid ? wtxid : txid;
     const GenTxid kept = forget_wtxid ? txid : wtxid;
-    const NodeId peer_forgotten = forget_wtxid ? peerW : peerT;
-    const NodeId peer_kept = forget_wtxid ? peerT : peerW;
 
-    scenario.ReceivedInv(peerT, txid, /*pref=*/true, MIN_TIME);
-    scenario.ReceivedInv(peerW, wtxid, /*pref=*/true, MIN_TIME);
-    scenario.Check(peer_forgotten, {forgotten}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f1");
-    scenario.Check(peer_kept, {}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f2");
+    scenario.ReceivedInv(peer_kept, kept, /*pref=*/true, MIN_TIME);
+    scenario.ReceivedInv(peer_f1, forgotten, /*pref=*/true, MIN_TIME);
+    if (peer_f2) scenario.ReceivedInv(*peer_f2, forgotten, /*pref=*/true, MIN_TIME);
 
-    // Possibly request it from the selected peer first.
-    if (config & 2) {
+    if (kept_completed) {
+        // Complete the kept-type announcement first; forgetting the forgotten type must then delete all
+        // remaining announcements for txhash (including peer_kept's COMPLETED entry).
+        scenario.Check(peer_kept, {kept}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f1");
+        scenario.Check(peer_f1, {}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f2");
+        if (peer_f2) scenario.Check(*peer_f2, {}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f3");
+
         if (m_rng.randbool()) scenario.AdvanceTime(RandomTime8s());
-        scenario.RequestedTx(peer_forgotten, txhash, MAX_TIME);
-        scenario.Check(peer_forgotten, {}, /*candidates=*/0, /*inflight=*/1, /*completed=*/0, "f3");
-        scenario.Check(peer_kept, {}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f4");
+        scenario.RequestedTx(peer_kept, txhash, MAX_TIME);
+        if (m_rng.randbool()) scenario.AdvanceTime(RandomTime8s());
+        scenario.ReceivedResponse(peer_kept, txhash);
+        scenario.Check(peer_kept, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/1, "f4");
+        scenario.Check(peer_f1, {forgotten}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f5");
+        if (peer_f2) scenario.Check(*peer_f2, {}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f6");
+
+        if (request_first) {
+            if (m_rng.randbool()) scenario.AdvanceTime(RandomTime8s());
+            scenario.RequestedTx(peer_f1, txhash, MAX_TIME);
+            if (peer_f2) {
+                // Make peer_f1 COMPLETED as well, so peer_f2 is the sole non-COMPLETED entry when
+                // ForgetTxHashOfType runs (testing the early break after MakeCompleted purges all entries).
+                if (m_rng.randbool()) scenario.AdvanceTime(RandomTime8s());
+                scenario.ReceivedResponse(peer_f1, txhash);
+                scenario.Check(peer_f1, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/1, "f7");
+                scenario.Check(*peer_f2, {forgotten}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f8");
+            } else {
+                scenario.Check(peer_f1, {}, /*candidates=*/0, /*inflight=*/1, /*completed=*/0, "f7");
+            }
+        }
+
+        if (m_rng.randbool()) scenario.AdvanceTime(RandomTime8s());
+        scenario.ForgetTxHashOfType(forgotten);
+        scenario.Check(peer_kept, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/0, "f9");
+        scenario.Check(peer_f1, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/0, "f10");
+        if (peer_f2) scenario.Check(*peer_f2, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/0, "f11");
+        return;
     }
 
-    // Forgetting one type deletes only the announcement of that type, and the other one becomes requestable.
+    scenario.Check(peer_f1, {forgotten}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f1");
+    if (peer_f2) scenario.Check(*peer_f2, {}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f2");
+    scenario.Check(peer_kept, {}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f3");
+
+    // Possibly request (and with a second forgotten peer, complete) peer_f1 first.
+    if (request_first) {
+        if (m_rng.randbool()) scenario.AdvanceTime(RandomTime8s());
+        scenario.RequestedTx(peer_f1, txhash, MAX_TIME);
+        if (peer_f2) {
+            if (m_rng.randbool()) scenario.AdvanceTime(RandomTime8s());
+            scenario.ReceivedResponse(peer_f1, txhash);
+            scenario.Check(peer_f1, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/1, "f4");
+            scenario.Check(*peer_f2, {forgotten}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f5");
+            scenario.Check(peer_kept, {}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f6");
+        } else {
+            scenario.Check(peer_f1, {}, /*candidates=*/0, /*inflight=*/1, /*completed=*/0, "f4");
+            scenario.Check(peer_kept, {}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f5");
+        }
+    }
+
+    // Forgetting one type deletes all announcements of that type, and the other type becomes requestable.
     if (m_rng.randbool()) scenario.AdvanceTime(RandomTime8s());
     scenario.ForgetTxHashOfType(forgotten);
-    scenario.Check(peer_forgotten, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/0, "f5");
-    scenario.Check(peer_kept, {kept}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f6");
+    scenario.Check(peer_f1, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/0, "f7");
+    if (peer_f2) scenario.Check(*peer_f2, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/0, "f8");
+    scenario.Check(peer_kept, {kept}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f9");
 
     // Forgetting a type of which no announcements remain is a no-op.
     if (m_rng.randbool()) scenario.AdvanceTime(RandomTime8s());
     scenario.ForgetTxHashOfType(forgotten);
-    scenario.Check(peer_kept, {kept}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f7");
+    scenario.Check(peer_kept, {kept}, /*candidates=*/1, /*inflight=*/0, /*completed=*/0, "f10");
 
     // Forgetting the other type deletes the remaining announcement.
     if (m_rng.randbool()) scenario.AdvanceTime(RandomTime8s());
     scenario.ForgetTxHashOfType(kept);
-    scenario.Check(peer_forgotten, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/0, "f8");
-    scenario.Check(peer_kept, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/0, "f9");
+    scenario.Check(peer_f1, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/0, "f11");
+    if (peer_f2) scenario.Check(*peer_f2, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/0, "f12");
+    scenario.Check(peer_kept, {}, /*candidates=*/0, /*inflight=*/0, /*completed=*/0, "f13");
 }
 
 /** Add to scenario a test that exercises clocks that go backwards. */
@@ -769,7 +835,7 @@ void TxRequestTest::TestInterleavedScenarios()
     // Add instances of every test, for every configuration.
     for (int n = 0; n < 64; ++n) {
         builders.emplace_back([this, n](Scenario& scenario) { BuildWtxidTest(scenario, n); });
-        builders.emplace_back([this, n](Scenario& scenario) { BuildTypedForgetTest(scenario, n & 3); });
+        builders.emplace_back([this, n](Scenario& scenario) { BuildTypedForgetTest(scenario, n & 15); });
         builders.emplace_back([this, n](Scenario& scenario) { BuildRequestOrderTest(scenario, n & 3); });
         builders.emplace_back([this, n](Scenario& scenario) { BuildSingleTest(scenario, n & 31); });
         builders.emplace_back([this, n](Scenario& scenario) { BuildPriorityTest(scenario, n & 31); });
