@@ -135,9 +135,7 @@ uint256 ParseHashO(const UniValue& o, std::string_view strKey)
 }
 std::vector<unsigned char> ParseHexV(const UniValue& v, std::string_view name)
 {
-    std::string strHex;
-    if (v.isStr())
-        strHex = v.get_str();
+    const std::string& strHex{v.get_str()};
     if (!IsHex(strHex))
         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("%s must be hexadecimal string (not '%s')", name, strHex));
     return ParseHex(strHex);

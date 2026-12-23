@@ -54,10 +54,12 @@ FUZZ_TARGET(parse_univalue, .init = initialize_parse_univalue)
     try {
         (void)ParseHexO(univalue, "A");
     } catch (const UniValue&) {
+    } catch (const std::runtime_error&) {
     }
     try {
         (void)ParseHexO(univalue, random_string);
     } catch (const UniValue&) {
+    } catch (const std::runtime_error&) {
     }
     try {
         (void)ParseHexV(univalue, "A");
