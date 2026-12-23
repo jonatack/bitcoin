@@ -58,6 +58,7 @@ add_executable(fuzz
   headerssync.cpp
   hex.cpp
   http_request.cpp
+  httprpc.cpp
   i2p.cpp
   integer.cpp
   key.cpp
