@@ -314,8 +314,26 @@ class RawTransactionsTest(BitcoinTestFramework):
         assert_raises_rpc_error(-3, "JSON value of type string is not of expected type array", self.nodes[0].createrawtransaction, [], 'foo')
         self.nodes[0].createrawtransaction(inputs=[], outputs={})  # Should not throw for backwards compatibility
         self.nodes[0].createrawtransaction(inputs=[], outputs=[])
-        assert_raises_rpc_error(-8, "Data must be hexadecimal string (not 'foo')", self.nodes[0].createrawtransaction, [], {'data': 'foo'})
-        assert_raises_rpc_error(-3, "JSON value of type number is not of expected type string", self.nodes[0].createrawtransaction, [], {'data': 99})
+        for outputs_fn in (lambda v: {'data': v}, lambda v: [{'data': v}]):
+            for invalid_hex in ('', '123', 'foo'):
+                assert_raises_rpc_error(
+                    -8,
+                    f"Data must be hexadecimal string (not '{invalid_hex}')",
+                    self.nodes[0].createrawtransaction, [], outputs_fn(invalid_hex),
+                )
+            for invalid_val, json_type in (
+                (99, 'number'),
+                (True, 'bool'),
+                (False, 'bool'),
+                (None, 'null'),
+                ([], 'array'),
+                ({}, 'object'),
+            ):
+                assert_raises_rpc_error(
+                    -3,
+                    f"JSON value of type {json_type} is not of expected type string",
+                    self.nodes[0].createrawtransaction, [], outputs_fn(invalid_val),
+                )
         assert_raises_rpc_error(-5, "Invalid Bitcoin address", self.nodes[0].createrawtransaction, [], {'foo': 0})
         assert_raises_rpc_error(-3, "Invalid amount", self.nodes[0].createrawtransaction, [], {address: 'foo'})
         assert_raises_rpc_error(-3, "Amount out of range", self.nodes[0].createrawtransaction, [], {address: -1})

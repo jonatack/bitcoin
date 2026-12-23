@@ -17,6 +17,8 @@
 
 #include <any>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include <boost/test/unit_test.hpp>
 
@@ -255,6 +257,7 @@ BOOST_AUTO_TEST_CASE(rpc_createraw_op_return)
     // Bad hex encoding of data output
     BOOST_CHECK_THROW(CallRPC("createrawtransaction [{\"txid\":\"a3b807410df0b60fcb9736768df5823938b2f838694939ba45f3c0a1bff150ed\",\"vout\":0}] {\"data\":\"12345\"}"), std::runtime_error);
     BOOST_CHECK_THROW(CallRPC("createrawtransaction [{\"txid\":\"a3b807410df0b60fcb9736768df5823938b2f838694939ba45f3c0a1bff150ed\",\"vout\":0}] {\"data\":\"12345g\"}"), std::runtime_error);
+    BOOST_CHECK_EXCEPTION(CallRPC("createrawtransaction [{\"txid\":\"a3b807410df0b60fcb9736768df5823938b2f838694939ba45f3c0a1bff150ed\",\"vout\":0}] {\"data\":99}"), std::runtime_error, HasReason{"JSON value of type number is not of expected type string"});
 
     // Data 81 bytes long
     BOOST_CHECK_NO_THROW(CallRPC("createrawtransaction [{\"txid\":\"a3b807410df0b60fcb9736768df5823938b2f838694939ba45f3c0a1bff150ed\",\"vout\":0}] {\"data\":\"010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081\"}"));
@@ -678,6 +681,50 @@ BOOST_AUTO_TEST_CASE(rpc_arg_helper)
         };
     CheckRpc(params, UniValue{JSON(R"([5, "hello", null, null, null, null, null])")}, check_positional);
     CheckRpc(params, UniValue{JSON(R"([5, "hello", 4, "test", true, 1.23, "world"])")}, check_positional);
+}
+
+BOOST_AUTO_TEST_CASE(rpc_parse_hex)
+{
+    // Valid hex strings
+    BOOST_CHECK((ParseHexV(JSON(R"("00")"), "Data") == std::vector<unsigned char>{0x00}));
+    BOOST_CHECK((ParseHexV(JSON(R"("99")"), "Data") == std::vector<unsigned char>{0x99}));
+    BOOST_CHECK((ParseHexV(JSON(R"("deadbeef")"), "Data") == std::vector<unsigned char>{0xde, 0xad, 0xbe, 0xef}));
+    BOOST_CHECK((ParseHexV(JSON(R"("DEADBEEF")"), "Data") == std::vector<unsigned char>{0xde, 0xad, 0xbe, 0xef}));
+
+    // Invalid hex strings raise RPC_INVALID_PARAMETER (-8) with the offending string
+    for (const std::string_view bad : {"", "123", "foo", " 00"}) {
+        BOOST_CHECK_EXCEPTION(
+            ParseHexV(UniValue{bad}, "Data"), UniValue,
+            HasJSON(strprintf(R"json({"code":-8,"message":"Data must be hexadecimal string (not '%s')"})json", bad)));
+    }
+
+    // Non-string JSON values throw UniValue::type_error (mapped to RPC_TYPE_ERROR -3 by ExecuteCommand)
+    for (const auto& [json, expected_type] : std::vector<std::pair<std::string_view, std::string_view>>{
+             {"99", "number"},
+             {"true", "bool"},
+             {"false", "bool"},
+             {"null", "null"},
+             {"[]", "array"},
+             {"{}", "object"},
+         }) {
+        BOOST_CHECK_EXCEPTION(
+            ParseHexV(JSON(json), "Data"), UniValue::type_error,
+            HasReason{strprintf("JSON value of type %s is not of expected type string", expected_type)});
+    }
+
+    // ParseHexO object lookup
+    BOOST_CHECK((ParseHexO(JSON(R"({"script":"deadbeef"})"), "script") == std::vector<unsigned char>{0xde, 0xad, 0xbe, 0xef}));
+    BOOST_CHECK_EXCEPTION(
+        ParseHexO(JSON(R"({"script":"zz"})"), "script"), UniValue,
+        HasJSON(R"json({"code":-8,"message":"script must be hexadecimal string (not 'zz')"})json"));
+    BOOST_CHECK_EXCEPTION(
+        ParseHexO(JSON(R"({"script":99})"), "script"), UniValue::type_error,
+        HasReason{"JSON value of type number is not of expected type string"});
+    for (const std::string_view missing_or_non_obj : {"{}", "[]", "99", R"("deadbeef")"}) {
+        BOOST_CHECK_EXCEPTION(
+            ParseHexO(JSON(missing_or_non_obj), "script"), UniValue::type_error,
+            HasReason{"JSON value of type null is not of expected type string"});
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
