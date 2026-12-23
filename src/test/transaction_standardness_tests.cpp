@@ -16,9 +16,12 @@
 #include <uint256.h>
 #include <util/strencodings.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <boost/test/unit_test.hpp>
@@ -30,7 +33,7 @@ BOOST_FIXTURE_TEST_SUITE(transaction_standardness_tests, BasicTestingSetup)
 namespace {
 /// Policy settings passed to IsStandardTx, defaulting to the node defaults.
 struct StandardPolicy {
-    unsigned int max_op_return_relay{MAX_OP_RETURN_RELAY};
+    std::optional<unsigned> max_op_return_relay{MAX_OP_RETURN_RELAY};
     bool permit_bare_multisig{DEFAULT_PERMIT_BAREMULTISIG};
     CFeeRate dust_relay_fee{DUST_RELAY_TX_FEE};
 };
@@ -100,15 +103,20 @@ BOOST_AUTO_TEST_CASE(test_IsStandard_dust_limit)
     // Add dust outputs up to allowed maximum, still standard!
     CMutableTransaction t{MakeTx({StandardOutput()})};
     for (size_t i{0}; i < MAX_DUST_OUTPUTS_PER_TX; ++i) {
-        t.vout.emplace_back(0, t.vout[0].scriptPubKey);
+        t.vout.emplace_back(0, P2PKHScript());
         CheckIsStandard(t);
     }
 
     CheckDustThreshold(P2PKHScript(), dust_threshold);
 
     // Check dust with odd relay fee to verify rounding:
-    // dust_threshold = 182 * 3702 / 1000
+    // dust_threshold = ceil(182 * 3702 / 1000) = 674
     CheckDustThreshold(P2PKHScript(), 674, {.dust_relay_fee = CFeeRate{3702}});
+
+    // With dust_relay_fee = 0, no non-negative output is considered dust.
+    const CMutableTransaction zero_value_outputs{MakeTx(std::vector<CTxOut>(MAX_DUST_OUTPUTS_PER_TX + 1, CTxOut{0, P2PKHScript()}))};
+    CheckIsNotStandard(zero_value_outputs, "dust");
+    CheckIsStandard(zero_value_outputs, {.dust_relay_fee = CFeeRate{0}});
 }
 
 BOOST_AUTO_TEST_CASE(test_IsStandard_version)
@@ -119,14 +127,15 @@ BOOST_AUTO_TEST_CASE(test_IsStandard_version)
         return t;
     }};
 
-    // Disallowed version
+    // Disallowed versions
     CheckIsNotStandard(tx_with_version(std::numeric_limits<uint32_t>::max()), "version");
-    CheckIsNotStandard(tx_with_version(0), "version");
+    CheckIsNotStandard(tx_with_version(TX_MIN_STANDARD_VERSION - 1), "version");
     CheckIsNotStandard(tx_with_version(TX_MAX_STANDARD_VERSION + 1), "version");
 
-    // Allowed version
-    CheckIsStandard(tx_with_version(1));
-    CheckIsStandard(tx_with_version(2));
+    // Allowed versions
+    for (uint32_t version{TX_MIN_STANDARD_VERSION}; version <= TX_MAX_STANDARD_VERSION; ++version) {
+        CheckIsStandard(tx_with_version(version));
+    }
 }
 
 BOOST_AUTO_TEST_CASE(test_IsStandard_scriptpubkey)
@@ -159,7 +168,14 @@ BOOST_AUTO_TEST_CASE(test_IsStandard_op_return)
     CheckIsNotStandard(tx_with_op_return(CScript() << OP_RETURN << OP_RETURN), "scriptpubkey");
 
     // TxoutType::NULL_DATA w/o PUSHDATA
-    CheckIsStandard(tx_with_op_return(CScript() << OP_RETURN));
+    const CMutableTransaction bare_op_return{tx_with_op_return(CScript() << OP_RETURN)};
+    CheckIsStandard(bare_op_return);
+    CheckIsStandard(bare_op_return, {.max_op_return_relay = 1});
+
+    // Non-standard when datacarrier relay is disabled (0 or std::nullopt)
+    CheckIsNotStandard(bare_op_return, "datacarrier", {.max_op_return_relay = 0});
+    CheckIsNotStandard(bare_op_return, "datacarrier", {.max_op_return_relay = std::nullopt});
+    CheckIsStandard(MakeTx({StandardOutput()}), {.max_op_return_relay = std::nullopt});
 }
 
 BOOST_AUTO_TEST_CASE(test_IsStandard_multiple_op_return)
