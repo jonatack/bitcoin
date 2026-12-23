@@ -600,18 +600,22 @@ class SendHeadersTest(BitcoinTestFramework):
 
         self.log.info("Part 6: Testing handling of headers for blocks we marked invalid")
         # Mine a block and mark it invalid, so that the block index caches its header as invalid
-        invalidated_block_hash = self.generate(self.nodes[0], 1)[0]
+        invalidated_block_hash = self.generate(self.nodes[0], 1, sync_fun=self.no_op)[0]
         self.nodes[0].invalidateblock(invalidated_block_hash)
         invalidated_block_header = from_hex(CBlockHeader(), self.nodes[0].getblockheader(invalidated_block_hash, verbose=False))
 
+        invalid_header_warning = f'block {invalidated_block_hash} was previously marked invalid (received from peer='
         self.log.info("Part 6a: an outbound peer announcing the invalid header is disconnected")
         outbound_node = self.nodes[0].add_outbound_p2p_connection(BaseNode(), p2p_idx=0)
-        with self.nodes[0].assert_debug_log(['Misbehaving', 'invalid header received']):
+        with self.nodes[0].assert_debug_log([invalid_header_warning, 'Misbehaving', 'invalid header received']):
             outbound_node.send_header_for_blocks([invalidated_block_header])
             outbound_node.wait_for_disconnect()
 
         self.log.info("Part 6b: an inbound peer announcing the invalid header is not punished")
-        with self.nodes[0].assert_debug_log(expected_msgs=['invalid header received'], unexpected_msgs=['Misbehaving']):
+        with self.nodes[0].assert_debug_log(
+            expected_msgs=['invalid header received'],
+            unexpected_msgs=[invalid_header_warning, 'Misbehaving'],
+        ):
             test_node.send_header_for_blocks([invalidated_block_header])
             test_node.sync_with_ping()
 
