@@ -463,29 +463,37 @@ class HTTPBasicsTest (BitcoinTestFramework):
         conn = BitcoinHTTPConnection(self.node)
         conn.post('/', '{"method": "getblockcount"}').read()
 
-        # A valid request, sent one byte at a time from a background thread.
-        # At this pace it takes about an hour to send, so it never completes
-        # during the test. The pace is too fast for the idle timeout, and the
-        # first byte arms the server's deadline right away.
-        slow_http_request = f'GET /{"x" * (MAX_HEADERS_SIZE - 1000)} HTTP/1.1\r\n\r\n'.encode("ascii")
+        # A valid request, sent one byte at a time. At 0.1s per byte the
+        # MAX_BODY_SIZE body would take over a month to send, so it never
+        # completes during the test even under large timeout factors, while
+        # refreshing the idle timer often enough to avoid spurious idle
+        # timeouts under load.
+        slow_request_head = (
+            f"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {MAX_BODY_SIZE}\r\n\r\n"
+        ).encode("ascii")
+        trickle_interval = RPCSERVERTIMEOUT / 20
         stop_trickling = threading.Event()
 
         def trickle_request(conn):
-            for i in range(len(slow_http_request)):
+            # Byte 0 is sent synchronously before submitting so the server's
+            # deadline is armed immediately inside assert_debug_log.
+            for i in range(1, len(slow_request_head) + MAX_BODY_SIZE):
+                if stop_trickling.wait(trickle_interval):
+                    return "stopped"
+                byte = slow_request_head[i:i + 1] if i < len(slow_request_head) else b"x"
                 try:
-                    conn.send_raw(slow_http_request[i:i + 1])
+                    conn.send_raw(byte)
                 except NETWORK_ERRORS:
                     # The server disconnected mid-write.
                     return "errors"
-                if stop_trickling.wait(RPCSERVERTIMEOUT / 4):
-                    return "stopped"
             return "completed"
 
-        start = time.monotonic()
         with (
             self.node.assert_debug_log(["took too long to send a complete request"]),
             concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex,
         ):
+            start = time.monotonic()
+            conn.send_raw(slow_request_head[:1])
             future = ex.submit(trickle_request, conn)
             try:
                 # The server is full, so a new client waits in the kernel's accept queue.

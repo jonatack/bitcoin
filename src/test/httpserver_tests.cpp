@@ -890,9 +890,13 @@ BOOST_AUTO_TEST_CASE(http_request_deadline_tests)
         BOOST_CHECK(!HTTPRemoteClient::TryReadRequest(client));
         BOOST_CHECK(!client->ShouldDisconnect(now(), timeout, /*disconnect_all=*/false));
 
-        // The read left the client looking active, so only the completion
-        // deadline, counted from the first read, is left to disconnect it.
-        clock += 10s;
+        // Exactly at the deadline (now - m_request_since == timeout), the
+        // client is not yet disconnected; crossing the boundary disconnects it
+        // even though the idle timer is still fresh.
+        clock += 5s;
+        BOOST_CHECK(!client->ShouldDisconnect(now(), timeout, /*disconnect_all=*/false));
+
+        clock += 1ms;
         {
             ASSERT_DEBUG_LOG("HTTP client took too long to send a complete request");
             BOOST_CHECK(client->ShouldDisconnect(now(), timeout, /*disconnect_all=*/false));
@@ -908,6 +912,7 @@ BOOST_AUTO_TEST_CASE(http_request_deadline_tests)
             std::unique_ptr request{HTTPRemoteClient::TryReadRequest(client)};
             BOOST_REQUIRE(request);
             clock += timeout + 5s;
+            BOOST_CHECK(!client->ShouldDisconnect(now(), timeout, /*disconnect_all=*/false));
             request->WriteReply(HTTP_OK);
         }
         // The reply reset the idle timer and isn't busy any more, so only a
@@ -931,6 +936,18 @@ BOOST_AUTO_TEST_CASE(http_request_deadline_tests)
 
         client->RestartRequestDeadline();
         BOOST_CHECK(!client->ShouldDisconnect(now(), timeout, /*disconnect_all=*/false));
+
+        // Verify RestartRequestDeadline() re-armed (rather than cleared) the
+        // deadline at the restart timestamp, preserving the strict > boundary.
+        clock += timeout;
+        client->SetIdleSince(now());
+        BOOST_CHECK(!client->ShouldDisconnect(now(), timeout, /*disconnect_all=*/false));
+
+        clock += 1ms;
+        {
+            ASSERT_DEBUG_LOG("HTTP client took too long to send a complete request");
+            BOOST_CHECK(client->ShouldDisconnect(now(), timeout, /*disconnect_all=*/false));
+        }
     }
     {
         // Restarting the deadline while no request is in progress must not arm
@@ -1005,12 +1022,29 @@ BOOST_AUTO_TEST_CASE(http_request_deadline_io_loop_tests)
         std::shared_ptr<Pipes> m_gate;
     };
 
+    // Ensure the I/O thread, connected clients, and listening sockets are
+    // torn down cleanly even if a BOOST_REQUIRE fails and unwinds the test.
+    struct HTTPServerGuard {
+        HTTPServer& server;
+        explicit HTTPServerGuard(HTTPServer& s) : server{s} {}
+        HTTPServerGuard(const HTTPServerGuard&) = delete;
+        HTTPServerGuard& operator=(const HTTPServerGuard&) = delete;
+        ~HTTPServerGuard()
+        {
+            server.InterruptNet();
+            server.JoinSocketsThreads();
+            server.ClearConnectedClients();
+            server.StopListening();
+        }
+    };
+
     Mutex requests_mutex;
     std::deque<std::unique_ptr<HTTPRequest>> requests;
     HTTPServer server{[&](std::unique_ptr<HTTPRequest>&& req) {
         LOCK(requests_mutex);
         requests.push_back(std::move(req));
     }};
+    HTTPServerGuard server_guard{server};
     server.InitHTTPAllowList();
     server.SetServerTimeout(timeout);
     CService addr_bind{Lookup("0.0.0.0", /*portDefault=*/0, /*fAllowLookup=*/false).value()};
@@ -1106,13 +1140,6 @@ BOOST_AUTO_TEST_CASE(http_request_deadline_io_loop_tests)
             BOOST_REQUIRE(--attempts > 0);
         }
     }
-
-    // Stop the I/O loop and shutdown
-    server.InterruptNet();
-    // Wait for I/O loop to finish, after all connected sockets are closed
-    server.JoinSocketsThreads();
-    // Close all listening sockets
-    server.StopListening();
 }
 
 BOOST_AUTO_TEST_CASE(http_server_socket_tests)
