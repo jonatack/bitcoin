@@ -568,9 +568,7 @@ static CAmount AmountFromValue(const UniValue& value)
 
 static std::vector<unsigned char> ParseHexUV(const UniValue& v, const std::string& strName)
 {
-    std::string strHex;
-    if (v.isStr())
-        strHex = v.getValStr();
+    const std::string& strHex{v.get_str()};
     if (!IsHex(strHex))
         throw std::runtime_error(strName + " must be hexadecimal string (not '" + strHex + "')");
     return ParseHex(strHex);
@@ -658,8 +656,7 @@ static void MutateTxSign(CMutableTransaction& tx, const std::string& flagStr)
             // add redeemScript to the tempKeystore so it can be signed:
             if ((scriptPubKey.IsPayToScriptHash() || scriptPubKey.IsPayToWitnessScriptHash()) &&
                 prevOut.exists("redeemScript")) {
-                UniValue v = prevOut["redeemScript"];
-                std::vector<unsigned char> rsData(ParseHexUV(v, "redeemScript"));
+                std::vector<unsigned char> rsData(ParseHexUV(prevOut["redeemScript"], "redeemScript"));
                 CScript redeemScript(rsData.begin(), rsData.end());
                 if (!tempKeystore.AddCScript(redeemScript)) {
                     throw std::runtime_error(strprintf("Error adding redeemscript=%s", HexStr(redeemScript)));
