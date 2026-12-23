@@ -277,7 +277,10 @@ Result CreateRateBumpTransaction(CWallet& wallet, const Txid& txid, const CCoinC
         } else {
             CTxDestination dest;
             ExtractDestination(output.scriptPubKey, dest);
-            if (!original_change_index.has_value() && OutputIsChange(wallet, output)) {
+            // Outputs without a destination (CNoDestination, e.g. imported bare
+            // multi() or raw() scripts) cannot be recycled via destChange since
+            // CreateTransactionInternal treats CNoDestination as unset.
+            if (!original_change_index.has_value() && !std::holds_alternative<CNoDestination>(dest) && OutputIsChange(wallet, output)) {
                 new_coin_control.destChange = dest;
             } else {
                 CRecipient recipient = {dest, output.nValue, false};
