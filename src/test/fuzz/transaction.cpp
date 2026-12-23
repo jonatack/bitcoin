@@ -49,9 +49,37 @@ FUZZ_TARGET(transaction, .init = initialize_transaction)
         valid_mutable_tx = false;
     }
     assert(valid_tx == valid_mutable_tx);
+
+    bool valid_p2p_tx = true;
+    SpanReader p2p_ds{buffer};
+    CMutableTransaction p2p_tx;
+    try {
+        p2p_ds >> TX_WITH_WITNESS_P2P(p2p_tx);
+    } catch (const std::ios_base::failure&) {
+        valid_p2p_tx = false;
+    }
+    Assert(valid_p2p_tx == (valid_tx && !tx.vin.empty() && !tx.vout.empty()));
+    if (valid_p2p_tx) {
+        Assert(p2p_ds.size() == ds.size());
+        Assert(CTransaction{p2p_tx}.GetWitnessHash() == tx.GetWitnessHash());
+    }
+
+    {
+        CMutableTransaction no_witness_tx;
+        try {
+            SpanReader{buffer} >> TX_NO_WITNESS(no_witness_tx);
+            Assert(no_witness_tx.vin.size() <= MAX_INPUTS_PER_BLOCK);
+            Assert(no_witness_tx.vout.size() <= MAX_OUTPUTS_PER_BLOCK);
+            Assert(!no_witness_tx.HasWitness());
+        } catch (const std::ios_base::failure&) {
+        }
+    }
+
     if (!valid_tx) {
         return;
     }
+    Assert(tx.vin.size() <= MAX_INPUTS_PER_BLOCK);
+    Assert(tx.vout.size() <= MAX_OUTPUTS_PER_BLOCK);
 
     {
         TxValidationState state_with_dupe_check;
