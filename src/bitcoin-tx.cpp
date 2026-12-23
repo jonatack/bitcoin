@@ -13,7 +13,6 @@
 #include <common/system.h>
 #include <compat/compat.h>
 #include <consensus/amount.h>
-#include <consensus/consensus.h>
 #include <core_io.h>
 #include <crypto/sha256.h>
 #include <key_io.h>
@@ -273,13 +272,10 @@ static void MutateTxAddInput(CMutableTransaction& tx, const std::string& strInpu
         throw std::runtime_error("invalid TX input txid");
     }
 
-    static const unsigned int minTxOutSz = 9;
-    static const unsigned int maxVout = MAX_BLOCK_WEIGHT / (WITNESS_SCALE_FACTOR * minTxOutSz);
-
     // extract and validate vout
     const std::string& strVout = vStrInputParts[1];
     const auto vout{ToIntegral<uint32_t>(strVout)};
-    if (!vout || *vout > maxVout) {
+    if (!vout || *vout >= MAX_OUTPUTS_PER_BLOCK) {
         throw std::runtime_error("invalid TX input vout '" + strVout + "'");
     }
 

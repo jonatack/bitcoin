@@ -332,6 +332,22 @@
   { "exec": "./bitcoin-tx",
     "args":
     ["-create",
+     "in=5897de6bd6027a475eadd57019d4e6872c396d0716c4875a5f1a6fcfdf385c1f:111110",
+     "delin=0"],
+    "output_cmp": "blanktxv2.hex",
+    "description": "Tests the check for the maximum allowed vout index (MAX_OUTPUTS_PER_BLOCK - 1) when adding an input"
+  },
+  { "exec": "./bitcoin-tx",
+    "args":
+    ["-create",
+     "in=5897de6bd6027a475eadd57019d4e6872c396d0716c4875a5f1a6fcfdf385c1f:111111"],
+    "return_code": 1,
+    "error_txt": "error: invalid TX input vout '111111'",
+    "description": "Tests the check for an out-of-range vout index (MAX_OUTPUTS_PER_BLOCK) when adding an input"
+  },
+  { "exec": "./bitcoin-tx",
+    "args":
+    ["-create",
      "outaddr=1"],
     "return_code": 1,
     "error_txt": "error: TX output missing or too many separators",
