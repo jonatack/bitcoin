@@ -208,9 +208,13 @@ std::vector<UniValue> JSONRPCProcessBatchReply(const UniValue& in)
     return batch;
 }
 
-static const JSONRPCClient g_no_client;
+static const JSONRPCClient& NoClient()
+{
+    static const JSONRPCClient no_client;
+    return no_client;
+}
 
-JSONRPCRequest::JSONRPCRequest() : JSONRPCRequest{g_no_client} {}
+JSONRPCRequest::JSONRPCRequest() : JSONRPCRequest{NoClient()} {}
 
 void JSONRPCRequest::parse(const UniValue& valRequest)
 {
