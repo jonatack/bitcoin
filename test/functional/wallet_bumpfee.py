@@ -23,8 +23,16 @@ from test_framework.descriptors import descsum_create
 from test_framework.extendedkey import ExtendedPrivateKey
 from test_framework.messages import (
     COIN,
+    COutPoint,
+    CTransaction,
+    CTxIn,
+    CTxOut,
     MAX_BIP125_RBF_SEQUENCE,
     MAX_SEQUENCE_NONFINAL,
+)
+from test_framework.script_util import (
+    key_to_p2pk_script,
+    keys_to_multisig_script,
 )
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
@@ -36,7 +44,10 @@ from test_framework.util import (
     find_vout_for_address,
 )
 from test_framework.wallet import MiniWallet
-from test_framework.wallet_util import WalletUnlock
+from test_framework.wallet_util import (
+    WalletUnlock,
+    get_generate_key,
+)
 
 # Fee rates (sat/vB)
 INSUFFICIENT =      1
@@ -108,6 +119,7 @@ class BumpFeeTest(BitcoinTestFramework):
         self.test_bump_back_to_yourself()
         self.test_bumpfee_maxfeerate_includes_bump_fee()
         self.test_provided_change_pos(rbf_node)
+        self.test_non_address_change_outputs()
         self.test_single_output()
 
         # Context independent tests
@@ -294,10 +306,141 @@ class BumpFeeTest(BitcoinTestFramework):
         send_res = rbf_node.send(outputs=[{dest_addr: 1}, {"data": "deadbeef"}])
         assert send_res["complete"]
         tx = rbf_node.gettransaction(txid=send_res["txid"], verbose=True)
-        data_pos = next(out["n"] for out in tx["decoded"]["vout"] if out["scriptPubKey"]["type"] == "nulldata")
+        assert_equal(len(tx["decoded"]["vout"]), 3)
+        data_out = next(out for out in tx["decoded"]["vout"] if out["scriptPubKey"]["type"] == "nulldata")
+        data_pos = data_out["n"]
         assert_raises_rpc_error(-8, "Change position refers to an output that cannot receive change (e.g. OP_RETURN)", rbf_node.bumpfee, send_res["txid"], {"original_change_index": data_pos})
         assert_raises_rpc_error(-8, "Change position refers to an output that cannot receive change (e.g. OP_RETURN)", rbf_node.psbtbumpfee, send_res["txid"], {"original_change_index": data_pos})
 
+        # Bumping the same transaction with original_change_index pointing to the
+        # actual change output, and re-bumping with auto-detection, preserves OP_RETURN.
+        real_change_out = next(out for out in tx["decoded"]["vout"] if out["scriptPubKey"]["type"] != "nulldata" and out["scriptPubKey"]["address"] != dest_addr)
+        real_change_addr = real_change_out["scriptPubKey"]["address"]
+        bumped = rbf_node.bumpfee(send_res["txid"], {"original_change_index": real_change_out["n"]})
+        bumped_tx = rbf_node.gettransaction(txid=bumped["txid"], verbose=True)
+        assert_equal(len(bumped_tx["decoded"]["vout"]), 3)
+        bumped_data_out = next(out for out in bumped_tx["decoded"]["vout"] if out["scriptPubKey"]["type"] == "nulldata")
+        assert_equal(bumped_data_out["scriptPubKey"]["hex"], data_out["scriptPubKey"]["hex"])
+        assert_equal(bumped_data_out["value"], 0)
+        bumped_change_out = next(out for out in bumped_tx["decoded"]["vout"] if out["scriptPubKey"].get("address") == real_change_addr)
+        bumped_change_value = bumped_change_out["value"]
+        assert_greater_than(real_change_out["value"], bumped_change_value)
+
+        rebumped = rbf_node.bumpfee(bumped["txid"])
+        rebumped_tx = rbf_node.gettransaction(txid=rebumped["txid"], verbose=True)
+        assert_equal(len(rebumped_tx["decoded"]["vout"]), 3)
+        rebumped_data_out = next(out for out in rebumped_tx["decoded"]["vout"] if out["scriptPubKey"]["type"] == "nulldata")
+        assert_equal(rebumped_data_out["scriptPubKey"]["hex"], data_out["scriptPubKey"]["hex"])
+        assert_equal(rebumped_data_out["value"], 0)
+        rebumped_change_out = next(out for out in rebumped_tx["decoded"]["vout"] if out["scriptPubKey"].get("address") == real_change_addr)
+        assert_greater_than(bumped_change_value, rebumped_change_out["value"])
+
+        self.clear_mempool()
+
+    def test_non_address_change_outputs(self):
+        self.log.info("Test bumpfee change handling for bare multisig and P2PK outputs")
+        node = self.nodes[1]
+        node.createwallet("non_addr_change_rbf")
+        wallet = node.get_wallet_rpc("non_addr_change_rbf")
+
+        for _ in range(4):
+            self.nodes[0].sendtoaddress(wallet.getnewaddress(), 1)
+        self.generate(self.nodes[0], 1)
+
+        key1 = get_generate_key()
+        key2 = get_generate_key()
+        multisig_spk = keys_to_multisig_script([bytes.fromhex(key1.pubkey), bytes.fromhex(key2.pubkey)], k=1)
+        p2pk_spk = key_to_p2pk_script(bytes.fromhex(key1.pubkey))
+
+        # Import bare multisig so IsMine() and OutputIsChange() both return true for it
+        import_res = wallet.importdescriptors([{
+            "desc": descsum_create(f"multi(1,{key1.privkey},{key2.privkey})"),
+            "timestamp": "now",
+        }])
+        assert import_res[0]["success"]
+
+        dest_addr = self.nodes[0].getnewaddress()
+        dest_spk = bytes.fromhex(self.nodes[0].getaddressinfo(dest_addr)["scriptPubKey"])
+
+        def send_custom_tx(utxo, outputs):
+            tx = CTransaction()
+            tx.vin = [CTxIn(COutPoint(int(utxo["txid"], 16), utxo["vout"]), nSequence=MAX_BIP125_RBF_SEQUENCE)]
+            tx.vout = [CTxOut(value, spk) for value, spk in outputs]
+            signed = wallet.signrawtransactionwithwallet(tx.serialize().hex())
+            assert signed["complete"]
+            return node.sendrawtransaction(signed["hex"])
+
+        utxos = wallet.listunspent()
+        assert_equal(len(utxos), 4)
+
+        # Bare multisig (CNoDestination): rejected when passed via original_change_index,
+        # and preserved (not treated as recyclable change) when auto-detecting change.
+        real_change_addr = wallet.getrawchangeaddress()
+        real_change_spk = bytes.fromhex(wallet.getaddressinfo(real_change_addr)["scriptPubKey"])
+        # Place real change before the IsMine bare multisig so that if auto-detection
+        # treated CNoDestination as change, it would overwrite destChange and drop both.
+        multi_txid = send_custom_tx(utxos[0], [
+            (int(Decimal("0.4") * COIN), real_change_spk),
+            (int(Decimal("0.3") * COIN), multisig_spk),
+            (int(Decimal("0.29999") * COIN), dest_spk),
+        ])
+        multi_tx = wallet.gettransaction(txid=multi_txid, verbose=True)
+        assert_equal(multi_tx["decoded"]["vout"][1]["scriptPubKey"]["type"], "multisig")
+
+        assert_raises_rpc_error(-8, "Change position refers to an output that cannot receive change (e.g. OP_RETURN)", wallet.bumpfee, multi_txid, {"original_change_index": 1})
+        assert_raises_rpc_error(-8, "Change position refers to an output that cannot receive change (e.g. OP_RETURN)", wallet.psbtbumpfee, multi_txid, {"original_change_index": 1})
+
+        bumped = wallet.bumpfee(multi_txid, {"fee_rate": 50})
+        bumped_tx = wallet.gettransaction(txid=bumped["txid"], verbose=True)
+        assert_equal(len(bumped_tx["decoded"]["vin"]), 1)
+        assert_equal(len(bumped_tx["decoded"]["vout"]), 3)
+        multi_out = next(out for out in bumped_tx["decoded"]["vout"] if out["scriptPubKey"]["type"] == "multisig")
+        assert_equal(multi_out["scriptPubKey"]["hex"], multisig_spk.hex())
+        assert_equal(multi_out["value"], Decimal("0.3"))
+        dest_out = next(out for out in bumped_tx["decoded"]["vout"] if out["scriptPubKey"].get("address") == dest_addr)
+        assert_equal(dest_out["value"], Decimal("0.29999"))
+        change_out = next(out for out in bumped_tx["decoded"]["vout"] if out["scriptPubKey"].get("address") == real_change_addr)
+        assert_greater_than(Decimal("0.4"), change_out["value"])
+
+        # Valid P2PK (PubKeyDestination): accepted by original_change_index and
+        # recycled with reduced change amount.
+        p2pk_txid = send_custom_tx(utxos[1], [
+            (int(Decimal("0.5") * COIN), dest_spk),
+            (int(Decimal("0.49999") * COIN), p2pk_spk),
+        ])
+        p2pk_tx = wallet.gettransaction(txid=p2pk_txid, verbose=True)
+        assert_equal(p2pk_tx["decoded"]["vout"][1]["scriptPubKey"]["type"], "pubkey")
+
+        psbt_p2pk = wallet.psbtbumpfee(p2pk_txid, {"fee_rate": 50, "original_change_index": 1})
+        assert_equal(psbt_p2pk["errors"], [])
+        assert "psbt" in psbt_p2pk
+
+        bumped_p2pk = wallet.bumpfee(p2pk_txid, {"fee_rate": 50, "original_change_index": 1})
+        bumped_p2pk_tx = wallet.gettransaction(txid=bumped_p2pk["txid"], verbose=True)
+        assert_equal(len(bumped_p2pk_tx["decoded"]["vin"]), 1)
+        assert_equal(len(bumped_p2pk_tx["decoded"]["vout"]), 2)
+        p2pk_out = next(out for out in bumped_p2pk_tx["decoded"]["vout"] if out["scriptPubKey"]["type"] == "pubkey")
+        assert_equal(p2pk_out["scriptPubKey"]["hex"], p2pk_spk.hex())
+        assert_greater_than(Decimal("0.49999"), p2pk_out["value"])
+        dest_p2pk_out = next(out for out in bumped_p2pk_tx["decoded"]["vout"] if out["scriptPubKey"].get("address") == dest_addr)
+        assert_equal(dest_p2pk_out["value"], Decimal("0.5"))
+
+        # Single-output IsMine bare multisig bumped without original_change_index:
+        # kept as a recipient and funded from another UTXO rather than failing with
+        # "Transaction must have at least one recipient".
+        single_multi_txid = send_custom_tx(utxos[2], [
+            (int(Decimal("0.99999") * COIN), multisig_spk),
+        ])
+        bumped_single = wallet.bumpfee(single_multi_txid, {"fee_rate": 50})
+        bumped_single_tx = wallet.gettransaction(txid=bumped_single["txid"], verbose=True)
+        assert_equal(len(bumped_single_tx["decoded"]["vin"]), 2)
+        assert_equal(len(bumped_single_tx["decoded"]["vout"]), 2)
+        single_multi_out = next(out for out in bumped_single_tx["decoded"]["vout"] if out["scriptPubKey"]["type"] == "multisig")
+        assert_equal(single_multi_out["scriptPubKey"]["hex"], multisig_spk.hex())
+        assert_equal(single_multi_out["value"], Decimal("0.99999"))
+
+        wallet.unloadwallet()
+        self.clear_mempool()
 
     def test_single_output(self):
         self.log.info("Test that single output txs can be bumped")
