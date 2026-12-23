@@ -18,6 +18,7 @@
 #include <walletinitinterface.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -25,7 +26,6 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <vector>
 
 using util::SplitString;
@@ -131,6 +131,28 @@ static std::optional<std::string> CheckWhitelist(const std::string& user, const 
 }
 
 /**
+ * Check whether `str` fits within `max_len` bytes after UniValue JSON string
+ * escaping (control bytes and 0x7f expand up to 6x, quotes/backslashes 2x).
+ */
+static bool FitsJsonEscapedLength(std::string_view str, size_t max_len)
+{
+    if (str.size() > max_len) return false;
+    size_t escaped_len{0};
+    for (const char c : str) {
+        const auto ch{static_cast<unsigned char>(c)};
+        if (ch == '\b' || ch == '\t' || ch == '\n' || ch == '\f' || ch == '\r' || ch == '"' || ch == '\\') {
+            escaped_len += 2;
+        } else if (ch < 0x20 || ch == 0x7f) {
+            escaped_len += 6;
+        } else {
+            escaped_len += 1;
+        }
+        if (escaped_len > max_len) return false;
+    }
+    return true;
+}
+
+/**
  * Build the error message for the requests held back by a batch that
  * -rpcwhitelist refused. `denied[i]` holds the reason request i was refused,
  * or is empty if it was only held back by another one.
@@ -144,15 +166,19 @@ static std::string NotExecutedMessage(const UniValue& batch, const std::vector<s
     // method name, would let one batch ask for a reply that grows with the
     // product of its denied and held-back requests.
     constexpr size_t MAX_NAMED_DENIED_METHODS{3};
-    // Longest method name to include. RPC method names are much shorter.
+    // Longest JSON-escaped method name to include. RPC method names are much
+    // shorter, and bounding escaped length prevents control characters (which
+    // expand up to 6x in JSON) from inflating the repeated error message.
     constexpr size_t MAX_NAMED_METHOD_LENGTH{64};
     std::vector<std::string> named;
-    std::unordered_set<std::string_view> seen;
+    std::set<std::string_view> seen;
     for (size_t i{0}; i < batch.size(); ++i) {
         if (denied[i].empty()) continue;
         const std::string& method{batch[i].find_value("method").get_str()};
         if (!seen.insert(method).second) continue;
-        if (named.size() < MAX_NAMED_DENIED_METHODS && method.size() <= MAX_NAMED_METHOD_LENGTH) named.push_back(strprintf("'%s'", method));
+        if (named.size() < MAX_NAMED_DENIED_METHODS && FitsJsonEscapedLength(method, MAX_NAMED_METHOD_LENGTH)) {
+            named.push_back(strprintf("'%s'", method));
+        }
     }
     std::string methods{util::Join(named, ", ")};
     const size_t unnamed{seen.size() - named.size()};
@@ -206,7 +232,7 @@ static UniValue ExecuteBatch(const UniValue& batch, const JSONRPCClient& client,
             any_denied = true;
         }
     }
-    const std::string not_executed{any_denied ? NotExecutedMessage(batch, denied) : ""};
+    std::optional<std::string> not_executed;
 
     // Execute each request
     status = HTTP_OK;
@@ -224,10 +250,16 @@ static UniValue ExecuteBatch(const UniValue& batch, const JSONRPCClient& client,
             error = JSONRPCError(RPC_PARSE_ERROR, e.what());
         }
         if (!error && any_denied) {
-            // In a refused batch, answer each request that parses with an
-            // error instead of running it.
-            error = denied[i].empty() ? JSONRPCError(RPC_REQUEST_NOT_EXECUTED, not_executed) :
-                                        JSONRPCError(RPC_METHOD_NOT_PERMITTED, denied[i]);
+            // In a refused batch, skip notifications (they neither run nor get
+            // a reply) and answer each other request with an error instead of
+            // running it.
+            if (req.IsNotification()) continue;
+            if (denied[i].empty()) {
+                if (!not_executed) not_executed = NotExecutedMessage(batch, denied);
+                error = JSONRPCError(RPC_REQUEST_NOT_EXECUTED, *not_executed);
+            } else {
+                error = JSONRPCError(RPC_METHOD_NOT_PERMITTED, denied[i]);
+            }
         }
         // A notification runs too; only its reply is left out below.
         UniValue response{error ? JSONRPCReplyObj(NullUniValue, std::move(*error), req.id, req.m_json_version) :
@@ -338,7 +370,7 @@ static void HTTPReq_JSONRPC(const std::any& context, HTTPRequest* req)
 
     // Write reply
     if (reply.isNull()) {
-        // Error case or no-content notification reply.
+        // No-content notification reply.
         req->WriteReply(status);
     } else {
         req->WriteHeader("Content-Type", "application/json");
