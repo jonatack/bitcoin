@@ -167,9 +167,9 @@ class CompactBlocksTest(BitcoinTestFramework):
         block.solve()
         return block
 
-    # Create 12 more anyone-can-spend utxo's for testing.
+    # Create 13 more anyone-can-spend utxo's for testing.
     def make_utxos(self):
-        COUNT = 12
+        COUNT = 13
         block = self.build_block_on_tip(self.nodes[0])
         self.segwit_node.send_and_ping(msg_no_witness_block(block))
         assert_equal(self.nodes[0].getbestblockhash(), block.hash_hex)
@@ -844,9 +844,14 @@ class CompactBlocksTest(BitcoinTestFramework):
 
     # Test that we don't get disconnected if we relay a compact block with valid header,
     # but invalid transactions.
-    def test_invalid_tx_in_compactblock(self, test_node):
+    def test_invalid_tx_in_compactblock(self, test_node, *, peer_idx):
         node = self.nodes[0]
         utxo = self.utxos.pop(0)
+
+        # Unsolicited compact blocks from non-HB peers are dropped before reconstruction,
+        # so ensure the peer is selected as high-bandwidth before sending them.
+        self.make_peer_hb_to_candidate(node, test_node)
+        assert_equal(node.getpeerinfo()[peer_idx]['bip152_hb_to'], True)
 
         block = self.build_block_with_transactions(node, utxo, 5)
         block.hashMerkleRoot = block.calc_merkle_root()
@@ -860,7 +865,11 @@ class CompactBlocksTest(BitcoinTestFramework):
         comp_block = HeaderAndShortIDs()
         comp_block.initialize_from_block(block, prefill_list=list(range(len(block.vtx))), use_witness=True)
         msg = msg_cmpctblock(comp_block.to_p2p())
-        test_node.send_and_ping(msg)
+        with node.assert_debug_log(
+            expected_msgs=[f'Initialized PartiallyDownloadedBlock for block {block.hash_hex}'],
+            unexpected_msgs=['not marked as high-bandwidth', 'Successfully reconstructed block', 'Misbehaving'],
+        ):
+            test_node.send_and_ping(msg)
 
         # Check that the tip didn't advance
         assert_not_equal(node.getbestblockhash(), block.hash_hex)
@@ -877,7 +886,14 @@ class CompactBlocksTest(BitcoinTestFramework):
         # will be cached.
         comp_block.initialize_from_block(block, prefill_list=list(range(len(block.vtx))), use_witness=True)
         msg = msg_cmpctblock(comp_block.to_p2p())
-        test_node.send_and_ping(msg)
+        with node.assert_debug_log(
+            expected_msgs=[
+                f'Successfully reconstructed block {block.hash_hex}',
+                f'BlockChecked: block hash={block.hash_hex} state=bad-txns-inputs-missingorspent',
+            ],
+            unexpected_msgs=['not marked as high-bandwidth', 'Misbehaving'],
+        ):
+            test_node.send_and_ping(msg)
 
         # The tip still didn't advance.
         assert_not_equal(node.getbestblockhash(), block.hash_hex)
@@ -886,16 +902,29 @@ class CompactBlocksTest(BitcoinTestFramework):
         # The failure above was cached. Submitting the compact block again will return a cached
         # consensus error (the code path is different) and still not get us disconnected (nor
         # advance the tip).
-        test_node.send_and_ping(msg)
+        with node.assert_debug_log(
+            expected_msgs=[
+                f'AcceptBlockHeader: block {block.hash_hex} is marked invalid',
+                'invalid header via cmpctblock',
+            ],
+            unexpected_msgs=['not marked as high-bandwidth', 'Misbehaving'],
+        ):
+            test_node.send_and_ping(msg)
         assert_not_equal(node.getbestblockhash(), block.hash_hex)
         test_node.sync_with_ping()
 
         # Now, announcing a second block building on top of the invalid one will get us disconnected.
+        invalid_block_hash = block.hash_hex
         block.hashPrevBlock = block.hash_int
         block.solve()
         comp_block.initialize_from_block(block, prefill_list=list(range(len(block.vtx))), use_witness=True)
         msg = msg_cmpctblock(comp_block.to_p2p())
-        test_node.send_await_disconnect(msg)
+        with node.assert_debug_log([
+            f'has prev block invalid: {invalid_block_hash}',
+            'Misbehaving',
+            'invalid header via cmpctblock',
+        ]):
+            test_node.send_await_disconnect(msg)
 
     def test_empty_getblocktxn_disconnects(self):
         self.log.info("Testing empty getblocktxn disconnects the peer...")
@@ -1161,7 +1190,12 @@ class CompactBlocksTest(BitcoinTestFramework):
         self.test_end_to_end_block_relay([self.segwit_node, self.additional_segwit_node])
 
         self.log.info("Testing handling of invalid compact blocks...")
-        self.test_invalid_tx_in_compactblock(self.segwit_node)
+        self.test_invalid_tx_in_compactblock(self.segwit_node, peer_idx=0)
+        # Also test an outbound peer so the BLOCK_CACHED_INVALID compact-block
+        # exemption (!via_compact_block) is exercised independently of !m_is_inbound.
+        outbound_invalid_peer = self.nodes[0].add_outbound_p2p_connection(TestP2PConn(), p2p_idx=4, connection_type="outbound-full-relay")
+        outbound_invalid_peer.send_and_ping(msg_sendcmpct())
+        self.test_invalid_tx_in_compactblock(outbound_invalid_peer, peer_idx=-1)
         self.test_empty_getblocktxn_disconnects()
 
         # The previous test will lead to a disconnection. Reconnect before continuing.
