@@ -195,8 +195,38 @@ class RPCWhitelistTest(BitcoinTestFramework):
                         ["getblockcount", "x" * 65, "getblockchaininfo", "getnetworkinfo", "getblockchaininfo", "getmempoolinfo", "uptime"])
         assert_equal(parse_response(resp)[1][0]["error"],
                      {"code": RPC_REQUEST_NOT_EXECUTED, "message": NOT_EXECUTED + "'getblockchaininfo', 'getnetworkinfo', 'getmempoolinfo' and 2 more"})
+        # Exact MAX_NAMED_METHOD_LENGTH (64) boundary: 64 bytes is included, 65 is not.
+        resp = rpcbatch(self.nodes[0], self.users[0], ["getblockcount", "x" * 64])
+        assert_equal(parse_response(resp)[1][0]["error"],
+                     {"code": RPC_REQUEST_NOT_EXECUTED, "message": NOT_EXECUTED + f"'{'x' * 64}'"})
         resp = rpcbatch(self.nodes[0], self.users[0], ["getblockcount", "x" * 65])
         assert_equal(parse_response(resp)[1][0]["error"], {"code": RPC_REQUEST_NOT_EXECUTED, "message": NOT_EXECUTED + "1 method with a long name"})
+        resp = rpcbatch(self.nodes[0], self.users[0], ["getblockcount", "x" * 65, "y" * 65])
+        assert_equal(parse_response(resp)[1][0]["error"], {"code": RPC_REQUEST_NOT_EXECUTED, "message": NOT_EXECUTED + "2 methods with long names"})
+
+        self.log.info("The held-back requests' error bounds JSON-escaped method length")
+        # Control characters (< 0x20 except \b\t\n\f\r) and 0x7f expand 6x (\u00XX);
+        # \b\t\n\f\r, '"', and '\\' expand 2x.
+        for method, included in [
+            ("\x01" * 10 + "abcd", True),    # 10 * 6 + 4 = 64 escaped bytes
+            ("\x01" * 10 + "abcde", False),  # 10 * 6 + 5 = 65 escaped bytes
+            ("\x01" * 64, False),            # 64 * 6 = 384 escaped bytes
+            ("\x7f" * 10 + "abcd", True),    # 10 * 6 + 4 = 64 escaped bytes
+            ("\x7f" * 11, False),            # 11 * 6 = 66 escaped bytes
+            ("\n" * 32, True),               # 32 * 2 = 64 escaped bytes
+            ("\n" * 33, False),              # 33 * 2 = 66 escaped bytes
+            ('"' * 32, True),                # 32 * 2 = 64 escaped bytes
+            ('"' * 33, False),               # 33 * 2 = 66 escaped bytes
+            ("\\" * 32, True),               # 32 * 2 = 64 escaped bytes
+            ("\\" * 33, False),              # 33 * 2 = 66 escaped bytes
+        ]:
+            resp = rpcbatch(self.nodes[0], self.users[0], ["getblockcount", method])
+            expected = f"'{method}'" if included else "1 method with a long name"
+            assert_equal(parse_response(resp)[1][0]["error"],
+                         {"code": RPC_REQUEST_NOT_EXECUTED, "message": NOT_EXECUTED + expected})
+        resp = rpcbatch(self.nodes[0], self.users[0], ["getblockcount", "\x01" * 64, "\x02" * 64, "\x03" * 64])
+        assert_equal(parse_response(resp)[1][0]["error"],
+                     {"code": RPC_REQUEST_NOT_EXECUTED, "message": NOT_EXECUTED + "3 methods with long names"})
 
         self.log.info("Denied method names are quoted, so an empty one is visible")
         # Use user2, because user1's whitelist ends in a comma, which permits
@@ -253,6 +283,25 @@ class RPCWhitelistTest(BitcoinTestFramework):
         assert_equal(parse_response(resp), (200, [{"result": self.nodes[0].getblockcount(), "error": None, "id": 0},
                                                   {"result": None, "error": {"code": -32600, "message": "Invalid Request object"}, "id": None}]))
 
+        self.log.info("A batch with a non-string method")
+        resp = rpcpost(self.nodes[0], self.users[0], '[{"method": "getblockcount", "id": 0}, {"method": 123, "id": 1}]')
+        assert_equal(parse_response(resp), (200, [{"result": self.nodes[0].getblockcount(), "error": None, "id": 0},
+                                                  {"result": None, "error": {"code": -32600, "message": "Method must be a string"}, "id": 1}]))
+
+        self.log.info("A batch with a non-string method and a denied request")
+        resp = rpcpost(self.nodes[0], self.users[0], '[{"method": 123, "id": 0}, {"method": "getnetworkinfo", "id": 1}]')
+        assert_equal(parse_response(resp), (200, [{"result": None, "error": {"code": -32600, "message": "Method must be a string"}, "id": 0},
+                                                  {"result": None, "error": {"code": RPC_METHOD_NOT_PERMITTED, "message": "User is not permitted to call method 'getnetworkinfo'"}, "id": 1}]))
+
+        self.log.info("A batch with a malformed JSON-RPC 2.0 no-id request whose method is denied")
+        resp = rpcpost(self.nodes[0], self.users[0],
+                       '[{"jsonrpc": "2.0", "method": "getnetworkinfo", "params": 123}, {"jsonrpc": "2.0", "method": "getblockcount", "id": 1}]')
+        # A malformed 2.0 request is not a notification, so it gets its parse error with id: null,
+        # while its denied method still refuses the batch.
+        assert_equal(parse_response(resp),
+                     (200, [{"jsonrpc": "2.0", "error": {"code": -32600, "message": "Params must be an array or object"}, "id": None},
+                            {"jsonrpc": "2.0", "error": {"code": RPC_REQUEST_NOT_EXECUTED, "message": NOT_EXECUTED + "'getnetworkinfo'"}, "id": 1}]))
+
     def test_rejected_method_logging(self):
         """Test logging a method rejected by the RPC whitelist."""
         self.log.info(f"[{self.users[0][0]}]: Testing rejected method logging")
@@ -293,9 +342,23 @@ class RPCWhitelistTest(BitcoinTestFramework):
             assert_equal(expected_status, rpccall(self.nodes[0], user, permission).status)
             resp = rpccall_v2(self.nodes[0], user, permission)
             assert_equal(200, resp.status)
+            body = json.loads(resp.body)
             if default_value:
-                assert_equal(RPC_METHOD_NOT_PERMITTED, json.loads(resp.body)["error"]["code"])
+                assert_equal(RPC_METHOD_NOT_PERMITTED, body["error"]["code"])
+            else:
+                assert "result" in body and "error" not in body
         if default_value:
+            self.log.info(f"[{user[0]}]: Testing rpcwhitelistdefault={default_value} notification and malformed single requests")
+            assert_equal(parse_response(rpccall_v2(self.nodes[0], user, "getbestblockhash", notification=True)), (204, None))
+            assert_equal(parse_response(rpcpost(self.nodes[0], user, "123")),
+                         (500, {"result": None, "error": {"code": -32700, "message": "Top-level object parse error"}, "id": None}))
+            assert_equal(parse_response(rpcpost(self.nodes[0], user, "{}")),
+                         (400, {"result": None, "error": {"code": -32600, "message": "Missing method"}}))
+            assert_equal(parse_response(rpcpost(self.nodes[0], user, '{"jsonrpc": "2.0"}')),
+                         (200, {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Missing method"}, "id": None}))
+            assert_equal(parse_response(rpcpost(self.nodes[0], user, '{"jsonrpc": "2.0", "method": 123, "id": 1}')),
+                         (200, {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Method must be a string"}, "id": 1}))
+
             self.log.info(f"[{user[0]}]: Testing rpcwhitelistdefault={default_value} batch")
             # Every request is refused, none runs, and the notification gets no reply.
             resp = rpcpost(self.nodes[0], user, '[{"jsonrpc": "2.0", "method": "setnetworkactive", "params": [false], "id": 0}, '

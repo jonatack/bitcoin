@@ -83,7 +83,7 @@ class TestBitcoinIpcCli(BitcoinTestFramework):
         self.log.info("Testing -rpcwhitelist denials over IPC")
         # -rpcwhitelistdefault=0 so the whitelist applies only to ipcuser and the
         # test framework's own cookie connection keeps working.
-        self.restart_node(0, extra_args=["-rpcwhitelistdefault=0", "-rpcwhitelist=ipcuser:getblockcount"])
+        self.start_node(0, extra_args=["-rpcwhitelistdefault=0", "-rpcwhitelist=ipcuser:getblockcount"])
         # Name the socket explicitly, because -ipcconnect=auto does not find it
         # when the datadir path is too long and the socket is in a temporary
         # directory instead.
@@ -101,11 +101,9 @@ class TestBitcoinIpcCli(BitcoinTestFramework):
         self.test_cli(args, call=["-getinfo"],
                       error="error code: -38\nerror message:\nUser is not permitted to call method 'getnetworkinfo'",
                       returncode=38)
-        self.restart_node(0)
 
     def run_test(self):
         self.test_errors()
-        self.start_node(0)
         self.test_whitelist()
 
 
