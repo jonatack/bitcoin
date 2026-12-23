@@ -101,10 +101,43 @@ class TestBitcoinIpcCli(BitcoinTestFramework):
         self.test_cli(args, call=["-getinfo"],
                       error="error code: -38\nerror message:\nUser is not permitted to call method 'getnetworkinfo'",
                       returncode=38)
+        self.stop_node(0)
+
+    def test_whitelist_noserver(self):
+        """-rpcwhitelist and -rpcwhitelistdefault apply over IPC even with -server=0."""
+        self.log.info("Testing -rpcwhitelist denials over IPC with -server=0")
+        node = self.nodes[0]
+        with node.assert_debug_log(
+            expected_msgs=["init message: Done loading"],
+            unexpected_msgs=["Initialized HTTP server"],
+            timeout=60,
+        ):
+            node.start(extra_args=["-server=0", "-rpcwhitelist=ipcuser:getblockcount,stop"])
+
+        args = [f"-ipcconnect=unix:{node.ipc_socket_path}", "-rpcuser=ipcuser"]
+        self.test_cli(args, call=["getblockcount"], expected="0\n")
+        self.test_cli(args,
+                      error="error code: -38\nerror message:\nUser is not permitted to call method 'echo'",
+                      returncode=38)
+        self.test_cli(args, call=["-getinfo"],
+                      error="error code: -38\nerror message:\nUser is not permitted to call method 'getnetworkinfo'",
+                      returncode=38)
+        # Unlisted users are denied all methods by default when -rpcwhitelist is set.
+        other_args = [f"-ipcconnect=unix:{node.ipc_socket_path}", "-rpcuser=otheruser"]
+        self.test_cli(other_args, call=["getblockcount"],
+                      error="error code: -38\nerror message:\nUser is not permitted to call any methods",
+                      returncode=38)
+        # Confirm HTTP RPC is disabled.
+        http_connect_error = f"error: Error while attempting to communicate with server 127.0.0.1:{rpc_port(node.index)} (Could not connect to the server)\n"
+        self.test_cli(["-noipcconnect"], http_connect_error)
+        # Shut down cleanly via IPC stop (allowed by ipcuser's whitelist).
+        self.test_cli(args, call=["stop"], expected=f"{self.config['environment']['CLIENT_NAME']} stopping\n")
+        node.wait_until_stopped()
 
     def run_test(self):
         self.test_errors()
         self.test_whitelist()
+        self.test_whitelist_noserver()
 
 
 if __name__ == '__main__':

@@ -7,9 +7,15 @@
 
 #include <any>
 
+class ArgsManager;
 class UniValue;
 enum HTTPStatusCode : int;
 struct JSONRPCClient;
+
+/** Initialize -rpcwhitelist and -rpcwhitelistdefault settings.
+ * Must be called before starting IPC or HTTP RPC listeners.
+ */
+void InitRPCWhitelist(const ArgsManager& args);
 
 /** Start HTTP RPC subsystem.
  * Precondition; HTTP and RPC has been started.

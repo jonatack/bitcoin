@@ -1603,6 +1603,11 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     g_wallet_init_interface.Construct(node);
     uiInterface.InitWallet();
 
+    // Initialize -rpcwhitelist before starting IPC or HTTP RPC listeners so
+    // IPC requests cannot race with whitelist setup and -rpcwhitelist is
+    // enforced over IPC even when -server=0.
+    InitRPCWhitelist(args);
+
     if (interfaces::Ipc* ipc = node.init->ipc()) {
         for (const std::string& configured_address : gArgs.GetArgs("-ipcbind")) {
             auto listen_address{interfaces::Ipc::parseListenAddress(configured_address)};

@@ -378,6 +378,32 @@ static void HTTPReq_JSONRPC(const std::any& context, HTTPRequest* req)
     }
 }
 
+void InitRPCWhitelist(const ArgsManager& args)
+{
+    g_rpc_whitelist.clear();
+    g_rpc_whitelist_default = args.GetBoolArg("-rpcwhitelistdefault", !args.GetArgs("-rpcwhitelist").empty());
+    for (const std::string& strRPCWhitelist : args.GetArgs("-rpcwhitelist")) {
+        auto pos = strRPCWhitelist.find(':');
+        std::string strUser = strRPCWhitelist.substr(0, pos);
+        bool intersect = g_rpc_whitelist.contains(strUser);
+        std::set<std::string>& whitelist = g_rpc_whitelist[strUser];
+        if (pos != std::string::npos) {
+            std::string strWhitelist = strRPCWhitelist.substr(pos + 1);
+            std::vector<std::string> whitelist_split = SplitString(strWhitelist, ", ");
+            std::set<std::string> new_whitelist{
+                std::make_move_iterator(whitelist_split.begin()),
+                std::make_move_iterator(whitelist_split.end())};
+            if (intersect) {
+                std::set<std::string> tmp_whitelist;
+                std::set_intersection(new_whitelist.begin(), new_whitelist.end(),
+                       whitelist.begin(), whitelist.end(), std::inserter(tmp_whitelist, tmp_whitelist.end()));
+                new_whitelist = std::move(tmp_whitelist);
+            }
+            whitelist = std::move(new_whitelist);
+        }
+    }
+}
+
 static bool InitRPCAuthentication()
 {
     std::string user;
@@ -441,28 +467,6 @@ static bool InitRPCAuthentication()
                 LogWarning("Invalid -rpcauth argument.");
                 return false;
             }
-        }
-    }
-
-    g_rpc_whitelist_default = gArgs.GetBoolArg("-rpcwhitelistdefault", !gArgs.GetArgs("-rpcwhitelist").empty());
-    for (const std::string& strRPCWhitelist : gArgs.GetArgs("-rpcwhitelist")) {
-        auto pos = strRPCWhitelist.find(':');
-        std::string strUser = strRPCWhitelist.substr(0, pos);
-        bool intersect = g_rpc_whitelist.contains(strUser);
-        std::set<std::string>& whitelist = g_rpc_whitelist[strUser];
-        if (pos != std::string::npos) {
-            std::string strWhitelist = strRPCWhitelist.substr(pos + 1);
-            std::vector<std::string> whitelist_split = SplitString(strWhitelist, ", ");
-            std::set<std::string> new_whitelist{
-                std::make_move_iterator(whitelist_split.begin()),
-                std::make_move_iterator(whitelist_split.end())};
-            if (intersect) {
-                std::set<std::string> tmp_whitelist;
-                std::set_intersection(new_whitelist.begin(), new_whitelist.end(),
-                       whitelist.begin(), whitelist.end(), std::inserter(tmp_whitelist, tmp_whitelist.end()));
-                new_whitelist = std::move(tmp_whitelist);
-            }
-            whitelist = std::move(new_whitelist);
         }
     }
 
