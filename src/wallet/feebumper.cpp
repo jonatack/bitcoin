@@ -4,6 +4,7 @@
 
 #include <wallet/feebumper.h>
 
+#include <addresstype.h>
 #include <coins.h>
 #include <common/system.h>
 #include <consensus/validation.h>
@@ -17,6 +18,8 @@
 #include <wallet/receive.h>
 #include <wallet/spend.h>
 #include <wallet/wallet.h>
+
+#include <variant>
 
 namespace wallet {
 //! Check whether transaction has descendant in wallet or mempool, or has been
@@ -187,15 +190,15 @@ Result CreateRateBumpTransaction(CWallet& wallet, const Txid& txid, const CCoinC
     const CTransactionRef& tx = wtx.GetTx();
 
     // Make sure that original_change_index is valid
-    if (original_change_index.has_value() && original_change_index.value() >= tx->vout.size()) {
-        errors.emplace_back(Untranslated("Change position is out of range"));
-        return Result::INVALID_PARAMETER;
-    }
-    // An output without a destination, such as an OP_RETURN, cannot be used as change
+    CTxDestination original_change_dest;
     if (original_change_index.has_value()) {
-        CTxDestination change_dest;
-        ExtractDestination(tx->vout.at(*original_change_index).scriptPubKey, change_dest);
-        if (std::holds_alternative<CNoDestination>(change_dest)) {
+        if (*original_change_index >= tx->vout.size()) {
+            errors.emplace_back(Untranslated("Change position is out of range"));
+            return Result::INVALID_PARAMETER;
+        }
+        // An output without a destination, such as an OP_RETURN, cannot be used as change
+        ExtractDestination(tx->vout.at(*original_change_index).scriptPubKey, original_change_dest);
+        if (std::holds_alternative<CNoDestination>(original_change_dest)) {
             errors.emplace_back(Untranslated("Change position refers to an output that cannot receive change (e.g. OP_RETURN)"));
             return Result::INVALID_PARAMETER;
         }
@@ -269,13 +272,17 @@ Result CreateRateBumpTransaction(CWallet& wallet, const Txid& txid, const CCoinC
     const auto& txouts = outputs.empty() ? tx->vout : outputs;
     for (size_t i = 0; i < txouts.size(); ++i) {
         const CTxOut& output = txouts.at(i);
-        CTxDestination dest;
-        ExtractDestination(output.scriptPubKey, dest);
-        if (original_change_index.has_value() ?  original_change_index.value() == i : OutputIsChange(wallet, output)) {
-            new_coin_control.destChange = dest;
+        if (original_change_index.has_value() && *original_change_index == i) {
+            new_coin_control.destChange = original_change_dest;
         } else {
-            CRecipient recipient = {dest, output.nValue, false};
-            recipients.push_back(recipient);
+            CTxDestination dest;
+            ExtractDestination(output.scriptPubKey, dest);
+            if (!original_change_index.has_value() && OutputIsChange(wallet, output)) {
+                new_coin_control.destChange = dest;
+            } else {
+                CRecipient recipient = {dest, output.nValue, false};
+                recipients.push_back(recipient);
+            }
         }
         new_outputs_value += output.nValue;
     }
@@ -283,7 +290,7 @@ Result CreateRateBumpTransaction(CWallet& wallet, const Txid& txid, const CCoinC
     // If no recipients, means that we are sending coins to a change address
     if (recipients.empty()) {
         // Just as a sanity check, ensure that the change address exist
-        if (std::get_if<CNoDestination>(&new_coin_control.destChange)) {
+        if (std::holds_alternative<CNoDestination>(new_coin_control.destChange)) {
             errors.emplace_back(Untranslated("Unable to create transaction. Transaction must have at least one recipient"));
             return Result::INVALID_PARAMETER;
         }
