@@ -5,6 +5,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <test/util/common.h>
+#include <test/util/logging.h>
 #include <test/util/setup_common.h>
 #include <util/check.h>
 #include <util/fs.h>
@@ -14,9 +15,12 @@
 #include <wallet/test/util.h>
 #include <wallet/walletutil.h>
 
+#include <sqlite3.h>
+
 #include <cstddef>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -304,6 +308,166 @@ BOOST_AUTO_TEST_CASE(in_memory_database_cannot_reopen)
     InMemoryWalletDatabase database;
     database.Close();
     BOOST_CHECK_THROW(database.Open(), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(sqlite_statement_bind_failure_and_recovery)
+{
+    InMemoryWalletDatabase database;
+    std::unique_ptr<DatabaseBatch> batch{database.MakeBatch()};
+
+    BOOST_CHECK(batch->Write(std::string{"k"}, std::string{"v"}));
+
+    // Expected overwrite=false primary-key collisions should log at warning level, not error.
+    {
+        ASSERT_DEBUG_LOG("warning] Unable to execute statement:");
+        BOOST_CHECK(!batch->Write(std::string{"k"}, std::string{"v2"}, /*fOverwrite=*/false));
+    }
+
+    // Lower SQLITE_LIMIT_LENGTH (SQLite clamps to a version-dependent minimum, e.g. 30 bytes)
+    // so short serialized strings ("k", "k2") fit while `oversized` triggers SQLITE_TOOBIG in Bind().
+    const int prev_limit{sqlite3_limit(database.m_db, SQLITE_LIMIT_LENGTH, 30)};
+    const int effective_limit{sqlite3_limit(database.m_db, SQLITE_LIMIT_LENGTH, -1)};
+    const std::string oversized(static_cast<size_t>(effective_limit) + 16, 'x');
+    try {
+        // Param 1 (key) bind failures
+        {
+            ASSERT_DEBUG_LOG("Unable to bind key to statement:");
+            BOOST_CHECK(!batch->Write(oversized, std::string{"v"}, /*fOverwrite=*/true));
+        }
+        {
+            ASSERT_DEBUG_LOG("Unable to bind key to statement:");
+            BOOST_CHECK(!batch->Write(oversized, std::string{"v"}, /*fOverwrite=*/false));
+        }
+
+        // Param 2 (value) bind failures after param 1 succeeds: Reset() must clear param 1
+        {
+            ASSERT_DEBUG_LOG("Unable to bind value to statement:");
+            BOOST_CHECK(!batch->Write(std::string{"k2"}, oversized, /*fOverwrite=*/true));
+        }
+        {
+            ASSERT_DEBUG_LOG("Unable to bind value to statement:");
+            BOOST_CHECK(!batch->Write(std::string{"k2"}, oversized, /*fOverwrite=*/false));
+        }
+        BOOST_CHECK(!batch->Exists(std::string{"k2"}));
+
+        // Read, Exists, Erase, ErasePrefix, and GetNewPrefixCursor bind failures
+        std::string read_val;
+        BOOST_CHECK(!batch->Read(oversized, read_val));
+        BOOST_CHECK(!batch->Exists(oversized));
+        BOOST_CHECK(!batch->Erase(oversized));
+        BOOST_CHECK(!batch->ErasePrefix(StringBytes(oversized)));
+        {
+            ASSERT_DEBUG_LOG("Unable to bind prefix_start to statement:");
+            BOOST_CHECK_THROW(batch->GetNewPrefixCursor(StringBytes(oversized)), std::runtime_error);
+        }
+    } catch (...) {
+        sqlite3_limit(database.m_db, SQLITE_LIMIT_LENGTH, prev_limit);
+        throw;
+    }
+    sqlite3_limit(database.m_db, SQLITE_LIMIT_LENGTH, prev_limit);
+
+    // Restoring the limit must allow all cached statements to work cleanly after Reset().
+    std::string read_val;
+    BOOST_CHECK(batch->Write(oversized, oversized, /*fOverwrite=*/false));
+    BOOST_CHECK(batch->Read(oversized, read_val));
+    BOOST_CHECK_EQUAL(read_val, oversized);
+    BOOST_CHECK(batch->Write(oversized, std::string{"updated_value"}, /*fOverwrite=*/true));
+    BOOST_CHECK(batch->Read(oversized, read_val));
+    BOOST_CHECK_EQUAL(read_val, "updated_value");
+    BOOST_CHECK(batch->Exists(oversized));
+    BOOST_CHECK(batch->Erase(oversized));
+    BOOST_CHECK(!batch->Exists(oversized));
+
+    DataStream prefix;
+    prefix << std::string{"k"};
+    BOOST_CHECK(batch->ErasePrefix(prefix));
+    BOOST_CHECK(!batch->Exists(std::string{"k"}));
+}
+
+BOOST_AUTO_TEST_CASE(sqlite_lazy_statement_prepare_failure)
+{
+    // Statements are prepared lazily, so dropping the main table after constructing a batch
+    // causes each operation to throw std::runtime_error on first use.
+    {
+        InMemoryWalletDatabase database;
+        std::unique_ptr<DatabaseBatch> batch{database.MakeBatch()};
+        BOOST_CHECK_EQUAL(sqlite3_exec(database.m_db, "DROP TABLE main", nullptr, nullptr, nullptr), SQLITE_OK);
+
+        std::string val;
+        BOOST_CHECK_THROW(batch->Read(std::string{"k"}, val), std::runtime_error);
+        BOOST_CHECK_THROW(batch->Exists(std::string{"k"}), std::runtime_error);
+        BOOST_CHECK_THROW(batch->Write(std::string{"k"}, std::string{"v"}, /*fOverwrite=*/true), std::runtime_error);
+        BOOST_CHECK_THROW(batch->Write(std::string{"k"}, std::string{"v"}, /*fOverwrite=*/false), std::runtime_error);
+        BOOST_CHECK_THROW(batch->Erase(std::string{"k"}), std::runtime_error);
+        BOOST_CHECK_THROW(batch->ErasePrefix(StringBytes("k")), std::runtime_error);
+        BOOST_CHECK_THROW(batch->GetNewCursor(), std::runtime_error);
+        BOOST_CHECK_THROW(batch->GetNewPrefixCursor(StringBytes("k")), std::runtime_error);
+    }
+
+    // If lazy statement preparation throws mid-transaction, unwinding ~SQLiteBatch() must
+    // roll back the transaction and release m_write_semaphore so subsequent batches succeed.
+    {
+        InMemoryWalletDatabase database;
+        {
+            SQLiteBatch init_batch{database};
+            BOOST_CHECK(init_batch.Write(std::string{"k0"}, std::string{"v0"}));
+        }
+
+        {
+            SQLiteBatch txn_batch{database};
+            BOOST_CHECK(txn_batch.TxnBegin());
+            BOOST_CHECK_EQUAL(sqlite3_exec(database.m_db, "DROP TABLE main", nullptr, nullptr, nullptr), SQLITE_OK);
+            BOOST_CHECK_THROW(txn_batch.Write(std::string{"k1"}, std::string{"v1"}), std::runtime_error);
+        }
+
+        BOOST_CHECK(!database.HasActiveTxn());
+
+        SQLiteBatch verify_batch{database};
+        BOOST_CHECK(verify_batch.Write(std::string{"k2"}, std::string{"v2"}));
+        std::string val;
+        BOOST_CHECK(verify_batch.Read(std::string{"k0"}, val));
+        BOOST_CHECK_EQUAL(val, "v0");
+        BOOST_CHECK(!verify_batch.Exists(std::string{"k1"}));
+        BOOST_CHECK(verify_batch.Read(std::string{"k2"}, val));
+        BOOST_CHECK_EQUAL(val, "v2");
+    }
+}
+
+BOOST_AUTO_TEST_CASE(sqlite_erase_cursor_and_column_blob_edge_cases)
+{
+    InMemoryWalletDatabase database;
+    SQLiteBatch batch{database};
+
+    // Insert zero-length BLOBs (where sqlite3_column_blob returns nullptr) and non-BLOB
+    // storage classes (INTEGER and TEXT, which require sqlite3_column_blob before sqlite3_column_bytes).
+    BOOST_CHECK_EQUAL(sqlite3_exec(database.m_db, "INSERT INTO main VALUES(X'', X'')", nullptr, nullptr, nullptr), SQLITE_OK);
+    BOOST_CHECK_EQUAL(sqlite3_exec(database.m_db, "INSERT INTO main VALUES(X'01', 12345)", nullptr, nullptr, nullptr), SQLITE_OK);
+    BOOST_CHECK_EQUAL(sqlite3_exec(database.m_db, "INSERT INTO main VALUES(X'02', 'textval')", nullptr, nullptr, nullptr), SQLITE_OK);
+
+    // Iterate all rows via GetNewCursor()
+    std::unique_ptr<DatabaseCursor> cursor = batch.GetNewCursor();
+    BOOST_REQUIRE(cursor != nullptr);
+    MockableData actual;
+    while (true) {
+        DataStream key, value;
+        DatabaseCursor::Status status = cursor->Next(key, value);
+        if (status == DatabaseCursor::Status::DONE) break;
+        BOOST_CHECK_EQUAL(status, DatabaseCursor::Status::MORE);
+        BOOST_CHECK(actual.emplace(SerializeData(key.begin(), key.end()), SerializeData(value.begin(), value.end())).second);
+    }
+    const MockableData expected{
+        {StringData(""), StringData("")},
+        {StringData("\x01"), StringData("12345")},
+        {StringData("\x02"), StringData("textval")},
+    };
+    BOOST_CHECK_EQUAL_COLLECTIONS(actual.begin(), actual.end(), expected.begin(), expected.end());
+
+    // Direct Erase() and GetNewCursor() reflection
+    BOOST_CHECK(batch.Write(std::string{"a"}, std::string{"va"}));
+    BOOST_CHECK(batch.Write(std::string{"b"}, std::string{"vb"}));
+    BOOST_CHECK(batch.Erase(std::string{"a"}));
+    BOOST_CHECK(!batch.Exists(std::string{"a"}));
+    BOOST_CHECK(batch.Exists(std::string{"b"}));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
