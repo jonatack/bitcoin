@@ -54,8 +54,9 @@ static int TraceSqlCallback(unsigned code, void* context, void* param1, void* pa
 }
 
 template <typename T>
-concept ColumnBlob = requires(T a, T::element_type* data, size_t size)
+concept ColumnBlob = requires(T::element_type* data, size_t size)
 {
+    T{};
     T(data, size);
 };
 
@@ -63,22 +64,21 @@ concept ColumnBlob = requires(T a, T::element_type* data, size_t size)
 class SQLiteStatement
 {
 private:
-    sqlite3& m_db;
     sqlite3_stmt* m_stmt{nullptr};
 
 public:
     explicit SQLiteStatement(sqlite3& db, const std::string& stmt_text)
-        : m_db(db)
     {
         const char *tail{nullptr};
         const char *text = stmt_text.c_str();
-        int res = sqlite3_prepare_v2(&m_db, text, -1, &m_stmt, &tail);
+        int res = sqlite3_prepare_v2(&db, text, -1, &m_stmt, &tail);
         if (res != SQLITE_OK) {
             throw std::runtime_error(strprintf(
                 "SQLiteStatement: Failed to prepare SQL statement '%s': %s", stmt_text, sqlite3_errstr(res)));
         }
         // Statements are pre-made and should never have more than one
         Assert(tail == text + stmt_text.size());
+        Assert(m_stmt);
     }
 
     SQLiteStatement(const SQLiteStatement&) = delete;
@@ -89,7 +89,7 @@ public:
         sqlite3_finalize(m_stmt);
     }
 
-    int Step()
+    [[nodiscard]] int Step()
     {
         return sqlite3_step(m_stmt);
     }
@@ -103,7 +103,7 @@ public:
     [[nodiscard]] bool Bind(int index, std::span<const std::byte> data, const std::string& description)
     {
         // Pass a pointer to the empty string "" below instead of passing the
-        // blob.data() pointer if the blob.data() pointer is null. Passing a null
+        // data.data() pointer if the data.data() pointer is null. Passing a null
         // data pointer to bind_blob would cause sqlite to bind the SQL NULL value
         // instead of the empty blob value X'', which would mess up SQL comparisons.
         int res = sqlite3_bind_blob(m_stmt, index, data.data() ? static_cast<const void*>(data.data()) : "", data.size(), SQLITE_STATIC);
@@ -119,25 +119,27 @@ public:
     template<typename T>
     T Column(int col)
     {
-        Assert(col < sqlite3_column_count(m_stmt));
-        if constexpr (std::integral<T> && sizeof(T) <= 4) {
+        Assert(col >= 0 && col < sqlite3_column_count(m_stmt));
+        if constexpr (std::integral<T> && std::is_signed_v<T> && sizeof(T) <= 4) {
             return sqlite3_column_int(m_stmt, col);
         } else if constexpr (std::integral<T> && std::is_signed_v<T> && sizeof(T) <= 8) {
             return static_cast<int64_t>(sqlite3_column_int64(m_stmt, col));
         } else if constexpr (std::is_same_v<T, std::string>) {
-            const char* text = (const char*)sqlite3_column_text(m_stmt, col);
+            const char* text = reinterpret_cast<const char*>(sqlite3_column_text(m_stmt, col));
             if (!text) {
                 return "";
             }
-            size_t size = sqlite3_column_bytes(m_stmt, col);
+            size_t size = static_cast<size_t>(sqlite3_column_bytes(m_stmt, col));
             return std::string(text, size);
         } else if constexpr (ColumnBlob<T>) {
-            return T(
-                reinterpret_cast<T::element_type*>(sqlite3_column_blob(m_stmt, col)),
-                static_cast<size_t>(sqlite3_column_bytes(m_stmt, col))
-            );
+            auto* data = reinterpret_cast<T::element_type*>(sqlite3_column_blob(m_stmt, col));
+            if (!data) {
+                return T{};
+            }
+            size_t size = static_cast<size_t>(sqlite3_column_bytes(m_stmt, col));
+            return T(data, size);
         } else {
-            static_assert(ALWAYS_FALSE<T>);
+            static_assert(ALWAYS_FALSE<T>, "Unsupported SQLite column type");
         }
     }
 };
@@ -362,15 +364,17 @@ void SQLiteDatabase::Open(int additional_flags)
 
     // Make the table for our key-value pairs
     // First check that the main table exists
-    SQLiteStatement check_main_stmt(*m_db, "SELECT name FROM sqlite_master WHERE type='table' AND name='main'");
-    ret = check_main_stmt.Step();
     bool table_exists;
-    if (ret == SQLITE_DONE) {
-        table_exists = false;
-    } else if (ret == SQLITE_ROW) {
-        table_exists = true;
-    } else {
-        throw std::runtime_error(strprintf("SQLiteDatabase: Failed to execute statement to check main table existence: %s", sqlite3_errstr(ret)));
+    {
+        SQLiteStatement check_main_stmt(*m_db, "SELECT name FROM sqlite_master WHERE type='table' AND name='main'");
+        ret = check_main_stmt.Step();
+        if (ret == SQLITE_DONE) {
+            table_exists = false;
+        } else if (ret == SQLITE_ROW) {
+            table_exists = true;
+        } else {
+            throw std::runtime_error(strprintf("SQLiteDatabase: Failed to execute statement to check main table existence: %s", sqlite3_errstr(ret)));
+        }
     }
 
     // Do the db setup things because the table doesn't exist only when we are creating a new wallet
@@ -528,19 +532,18 @@ bool SQLiteBatch::ReadKey(DataStream&& key, DataStream& value)
     return true;
 }
 
-bool SQLiteBatch::ExecStatement(SQLiteStatement* stmt)
+bool SQLiteBatch::ExecStatement(SQLiteStatement& stmt)
 {
     if (!m_database.m_db) return false;
-    assert(stmt);
 
     // Acquire semaphore if not previously acquired when creating a transaction.
     if (!m_txn) m_database.m_write_semaphore.acquire();
 
     // Execute
-    int res = stmt->Step();
-    stmt->Reset();
+    int res = stmt.Step();
+    stmt.Reset();
     if (res != SQLITE_DONE) {
-        LogError("Unable to execute statement: %s\n", sqlite3_errstr(res));
+        LogWarning("Unable to execute statement: %s", sqlite3_errstr(res));
     }
 
     if (!m_txn) m_database.m_write_semaphore.release();
@@ -565,7 +568,7 @@ bool SQLiteBatch::WriteKey(DataStream&& key, DataStream&& value, bool overwrite)
     // Insert index 1 is key, 2 is value
     if (!stmt->Bind(1, key, "key")) return false;
     if (!stmt->Bind(2, value, "value")) return false;
-    return ExecStatement(stmt);
+    return ExecStatement(*stmt);
 }
 
 bool SQLiteBatch::EraseKey(DataStream&& key)
@@ -575,7 +578,7 @@ bool SQLiteBatch::EraseKey(DataStream&& key)
 
     // Bind: leftmost parameter in statement is index 1
     if (!m_delete_stmt->Bind(1, key, "key")) return false;
-    return ExecStatement(m_delete_stmt.get());
+    return ExecStatement(*m_delete_stmt);
 }
 
 bool SQLiteBatch::ErasePrefix(std::span<const std::byte> prefix)
@@ -585,7 +588,7 @@ bool SQLiteBatch::ErasePrefix(std::span<const std::byte> prefix)
 
     // Bind: leftmost parameter in statement is index 1
     if (!m_delete_prefix_stmt->Bind(1, prefix, "key")) return false;
-    return ExecStatement(m_delete_prefix_stmt.get());
+    return ExecStatement(*m_delete_prefix_stmt);
 }
 
 bool SQLiteBatch::HasKey(DataStream&& key)
@@ -625,9 +628,9 @@ SQLiteCursor::SQLiteCursor(sqlite3& db, const std::string& stmt_text)
 {}
 
 SQLiteCursor::SQLiteCursor(sqlite3& db, const std::string& stmt_text, std::vector<std::byte> start_range, std::vector<std::byte> end_range)
-    : m_cursor_stmt{std::make_unique<SQLiteStatement>(db, stmt_text)},
-    m_prefix_range_start(std::move(start_range)),
-    m_prefix_range_end(std::move(end_range))
+    : m_prefix_range_start(std::move(start_range)),
+      m_prefix_range_end(std::move(end_range)),
+      m_cursor_stmt{std::make_unique<SQLiteStatement>(db, stmt_text)}
 {
     if (!m_cursor_stmt->Bind(1, m_prefix_range_start, "prefix_start")) {
         throw std::runtime_error("Unable to bind prefix start to prefix cursor");
@@ -670,7 +673,7 @@ std::unique_ptr<DatabaseCursor> SQLiteBatch::GetNewPrefixCursor(std::span<const 
 
     const char* stmt_text = end_range.empty() ? "SELECT key, value FROM main WHERE key >= ?" :
                             "SELECT key, value FROM main WHERE key >= ? AND key < ?";
-    return std::make_unique<SQLiteCursor>(*m_database.m_db, stmt_text, start_range, end_range);
+    return std::make_unique<SQLiteCursor>(*m_database.m_db, stmt_text, std::move(start_range), std::move(end_range));
 }
 
 bool SQLiteBatch::TxnBegin()

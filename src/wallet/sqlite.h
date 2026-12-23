@@ -22,13 +22,13 @@ class SQLiteStatement;
 class SQLiteCursor : public DatabaseCursor
 {
 private:
-    std::unique_ptr<SQLiteStatement> m_cursor_stmt{nullptr};
-public:
     // Copies of the prefix things for the prefix cursor.
     // Prevents SQLite from accessing temp variables for the prefix things.
+    // Declared before m_cursor_stmt so they outlive its SQLITE_STATIC bindings.
     std::vector<std::byte> m_prefix_range_start;
     std::vector<std::byte> m_prefix_range_end;
-
+    std::unique_ptr<SQLiteStatement> m_cursor_stmt{nullptr};
+public:
     explicit SQLiteCursor(sqlite3& db, const std::string& stmt_text);
     explicit SQLiteCursor(sqlite3& db, const std::string& stmt_text, std::vector<std::byte> start_range, std::vector<std::byte> end_range);
 
@@ -81,7 +81,7 @@ private:
     };
 
     void MaybeSetupSQLStatement(SQLiteStatementType type);
-    bool ExecStatement(SQLiteStatement* stmt);
+    bool ExecStatement(SQLiteStatement& stmt);
 
 protected:
     bool ReadKey(DataStream&& key, DataStream& value) override;
