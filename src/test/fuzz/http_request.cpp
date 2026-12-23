@@ -66,12 +66,13 @@ void SingleShotParse(const std::string& http_buffer, FuzzedDataProvider& provide
     CheckBodyMatchesFraming(http_request);
 }
 
-//! Expose HTTPRemoteClient with the receive buffer.
+//! Expose HTTPRemoteClient with the receive buffer and idle-timer hook.
 class FuzzClient : public HTTPRemoteClient
 {
 public:
     FuzzClient() : HTTPRemoteClient{/*id=*/0, /*addr=*/CService(), /*socket=*/std::make_unique<ZeroSock>()} {}
     void Receive(std::string_view s) { MutateRecvBuffer().append(s); }
+    using HTTPRemoteClient::SetIdleSince;
 };
 
 int StateRank(HTTPRequest::State s)
@@ -127,7 +128,10 @@ void Drain(const std::shared_ptr<FuzzClient>& client, RunResult& out)
                 assert(cur->GetState() != HTTPRequest::State::Complete);
                 assert(StateRank(cur->GetState()) >= StateRank(out.last_state));
                 out.last_state = cur->GetState();
-                if (cur->GetState() == HTTPRequest::State::Error) out.errored = true;
+                if (cur->GetState() == HTTPRequest::State::Error) {
+                    out.errored = true;
+                    assert(client->ShouldDisconnect(MockableSteadyClock::now(), /*rpcservertimeout=*/0s, /*disconnect_all=*/false));
+                }
                 if (const auto chunk_size{cur->GetChunkSize()}) {
                     assert(cur->GetChunkProgress() <= *chunk_size);
                 }
@@ -141,14 +145,55 @@ void Drain(const std::shared_ptr<FuzzClient>& client, RunResult& out)
         out.requests.emplace_back(req->GetRequestMethod(), req->GetURI(),
                                   req->GetHeader("Host").value_or(""), req->ReadBody());
 
-        // While a request is with a worker, nothing new is parsed or consumed.
+        // While a request is with a worker, nothing new is parsed or consumed,
+        // and neither the idle timeout nor the request deadline may disconnect
+        // the client (this also fuzz-verifies Assume(!m_req_busy)).
         const size_t buffered{client->GetRecvBuffer().size()};
         Assert(HTTPRemoteClient::TryReadRequest(client) == nullptr);
         assert(client->GetRecvBuffer().size() == buffered);
 
+        const auto now{MockableSteadyClock::now()};
+        constexpr auto timeout{30s};
+        const bool disconnected{client->ShouldDisconnect(now, /*rpcservertimeout=*/0s, /*disconnect_all=*/false)};
+        assert(client->ShouldDisconnect(now + timeout + 1s, timeout, /*disconnect_all=*/false) == disconnected);
+        client->RestartRequestDeadline();
+        assert(client->ShouldDisconnect(now + timeout + 1s, timeout, /*disconnect_all=*/false) == disconnected);
+
         req->WriteReply(HTTP_OK, ""); // clears m_req_busy
         out.last_state = HTTPRequest::State::Init;
     }
+}
+
+//! Verify ShouldDisconnect() and RestartRequestDeadline() against the final
+//! client state once all complete requests have been drained.
+void CheckRequestDeadline(const std::shared_ptr<FuzzClient>& client, FakeSteadyClock& steady_clock, const RunResult& res)
+{
+    constexpr auto timeout{30s};
+    const auto now{[] { return MockableSteadyClock::now(); }};
+    if (res.errored || client->ShouldDisconnect(now(), /*rpcservertimeout=*/0s, /*disconnect_all=*/false)) {
+        return;
+    }
+
+    const bool has_incomplete_request{res.last_state != HTTPRequest::State::Init || !res.remainder.empty()};
+
+    // Advance past timeout while keeping the idle timer fresh so only the
+    // request completion deadline can trigger disconnection.
+    steady_clock += timeout + 1s;
+    client->SetIdleSince(now());
+    assert(client->ShouldDisconnect(now(), timeout, /*disconnect_all=*/false) == has_incomplete_request);
+    assert(!client->ShouldDisconnect(now(), /*rpcservertimeout=*/0s, /*disconnect_all=*/false));
+
+    // RestartRequestDeadline() re-arms an active deadline to now + timeout
+    // and must not arm one when no request is in progress.
+    client->RestartRequestDeadline();
+    assert(!client->ShouldDisconnect(now(), timeout, /*disconnect_all=*/false));
+
+    steady_clock += timeout;
+    client->SetIdleSince(now());
+    assert(!client->ShouldDisconnect(now(), timeout, /*disconnect_all=*/false));
+
+    steady_clock += 1ms;
+    assert(client->ShouldDisconnect(now(), timeout, /*disconnect_all=*/false) == has_incomplete_request);
 }
 
 //! HTTP framing is defined by the byte stream, not by how TCP happened to split
@@ -170,6 +215,7 @@ void CheckSegmentationIndependence(const std::string& input, FuzzedDataProvider&
         client->Receive(input);
         Drain(client, one_shot);
         one_shot.remainder = client->GetRecvBuffer();
+        CheckRequestDeadline(client, steady_clock, one_shot);
     }
 
     // The same stream arrives in arbitrary pieces. Once the provider runs dry
@@ -185,6 +231,7 @@ void CheckSegmentationIndependence(const std::string& input, FuzzedDataProvider&
             Drain(client, sliced);
         }
         sliced.remainder = client->GetRecvBuffer();
+        CheckRequestDeadline(client, steady_clock, sliced);
     }
 
     assert(one_shot.requests == sliced.requests);
