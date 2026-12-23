@@ -303,6 +303,10 @@ class SendallTest(BitcoinTestFramework):
         self.log.info("Test sendall fails on unknown options or options of the wrong type")
         assert_raises_rpc_error(-3, "Unexpected key add_to_wllt",
                 self.wallet.sendall, recipients=[self.remainder_target], options={"add_to_wllt": "false"})
+        assert_raises_rpc_error(-3, "Unexpected key solving_data",
+                self.wallet.sendall, recipients=[self.remainder_target], options={"solving_data": {}})
+        assert_raises_rpc_error(-8, "Unknown named parameter solving_data",
+                self.wallet.sendall, recipients=[self.remainder_target], solving_data={})
         assert_raises_rpc_error(-3, "JSON value of type string for field add_to_wallet is not of expected type bool",
                 self.wallet.sendall, recipients=[self.remainder_target], options={"add_to_wallet": "false"})
 
