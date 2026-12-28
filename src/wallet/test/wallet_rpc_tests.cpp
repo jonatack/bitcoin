@@ -2,10 +2,12 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <rpc/protocol.h>
 #include <rpc/request.h>
 #include <test/util/setup_common.h>
 #include <univalue.h>
 #include <wallet/rpc/util.h>
+#include <wallet/types.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -35,6 +37,17 @@ BOOST_AUTO_TEST_CASE(ensure_unique_wallet_name)
     BOOST_CHECK_THROW(TestWalletName("/wallet/foo", "bar"), UniValue);
     BOOST_CHECK_THROW(TestWalletName("/wallet/foo", "foobar"), UniValue);
     BOOST_CHECK_THROW(TestWalletName("/wallet/foobar", "foo"), UniValue);
+}
+
+BOOST_AUTO_TEST_CASE(handle_wallet_error_code)
+{
+    BOOST_CHECK_EQUAL(HandleWalletErrorCode(WalletErrorCode::GenericError), RPC_WALLET_ERROR);
+    BOOST_CHECK_EQUAL(HandleWalletErrorCode(WalletErrorCode::UnlockNeeded), RPC_WALLET_UNLOCK_NEEDED);
+    BOOST_CHECK_EQUAL(HandleWalletErrorCode(WalletErrorCode::PassphraseIncorrect), RPC_WALLET_PASSPHRASE_INCORRECT);
+    BOOST_CHECK_EQUAL(HandleWalletErrorCode(WalletErrorCode::UnknownTransaction), RPC_INVALID_ADDRESS_OR_KEY);
+    BOOST_CHECK_EQUAL(HandleWalletErrorCode(WalletErrorCode::InvalidDescriptor), RPC_INVALID_ADDRESS_OR_KEY);
+    BOOST_CHECK_EQUAL(HandleWalletErrorCode(WalletErrorCode::InvalidParameter), RPC_INVALID_PARAMETER);
+    BOOST_CHECK_EQUAL(HandleWalletErrorCode(WalletErrorCode::MiscError), RPC_MISC_ERROR);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
