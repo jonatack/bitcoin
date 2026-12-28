@@ -2,13 +2,20 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or https://www.opensource.org/licenses/mit-license.php.
 
+#include <consensus/amount.h>
 #include <key.h>
+#include <primitives/transaction.h>
 #include <script/descriptor.h>
-#include <wallet/test/util.h>
-#include <wallet/wallet.h>
+#include <script/script.h>
+#include <sync.h>
 #include <test/util/common.h>
 #include <test/util/logging.h>
 #include <test/util/setup_common.h>
+#include <wallet/db.h>
+#include <wallet/test/util.h>
+#include <wallet/transaction.h>
+#include <wallet/wallet.h>
+#include <wallet/walletdb.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -126,6 +133,93 @@ BOOST_FIXTURE_TEST_CASE(wallet_load_descriptor_cache_invalid_xpub_size, TestingS
         ASSERT_DEBUG_LOG("descriptor last hardened cache xpub has invalid size");
         const std::shared_ptr<CWallet> wallet(new CWallet(m_node.chain.get(), "", std::move(database)));
         BOOST_CHECK_EQUAL(wallet->PopulateWalletFromDB(error, warnings), DBErrors::CORRUPT);
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(wallet_load_wtx_variants, TestingSetup)
+{
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+
+    // Build tx_a and a second witness variant tx_a_alt sharing tx_a's txid with a distinct wtxid.
+    CMutableTransaction mtx_a;
+    mtx_a.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    mtx_a.vin[0].scriptWitness = CScriptWitness{{{0x01}}};
+    mtx_a.vout.emplace_back(COIN, CScript() << OP_TRUE);
+    const CTransactionRef tx_a{MakeTransactionRef(mtx_a)};
+
+    CMutableTransaction mtx_a_alt{mtx_a};
+    mtx_a_alt.vin[0].scriptWitness = CScriptWitness{{{0x02}}};
+    const CTransactionRef tx_a_alt{MakeTransactionRef(mtx_a_alt)};
+    BOOST_REQUIRE_EQUAL(tx_a_alt->GetHash(), tx_a->GetHash());
+    BOOST_REQUIRE(tx_a_alt->GetWitnessHash() != tx_a->GetWitnessHash());
+
+    // Build tx_b with a distinct txid (and at least one input so TX_WITH_WITNESS round-trips).
+    CMutableTransaction mtx_b;
+    mtx_b.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 1});
+    mtx_b.vin[0].scriptWitness = CScriptWitness{{{0x01}}};
+    mtx_b.vout.emplace_back(2 * COIN, CScript() << OP_TRUE);
+    const CTransactionRef tx_b{MakeTransactionRef(mtx_b)};
+    BOOST_REQUIRE(tx_b->GetHash() != tx_a->GetHash());
+
+    auto make_db_with_tx = [&] {
+        std::unique_ptr<WalletDatabase> database = CreateMockableWalletDatabase();
+        {
+            WalletBatch batch(*database);
+            CWalletTx wtx_a{tx_a, TxStateInactive{}};
+            BOOST_CHECK(batch.WriteFullTx(wtx_a));
+        }
+        return database;
+    };
+
+    // Valid multi-variant load: both witness variants are loaded into CWalletTx::GetTxs().
+    {
+        std::unique_ptr<WalletDatabase> database = make_db_with_tx();
+        {
+            WalletBatch batch(*database);
+            BOOST_CHECK(batch.WriteWtxVariant(tx_a->GetHash(), tx_a_alt));
+        }
+        const std::shared_ptr<CWallet> wallet(new CWallet(m_node.chain.get(), "", std::move(database)));
+        BOOST_CHECK_EQUAL(wallet->PopulateWalletFromDB(error, warnings), DBErrors::LOAD_OK);
+        LOCK(wallet->cs_wallet);
+        const auto it = wallet->mapWallet.find(tx_a->GetHash());
+        BOOST_REQUIRE(it != wallet->mapWallet.end());
+        const auto& loaded_txs = it->second.GetTxs();
+        BOOST_CHECK_EQUAL(loaded_txs.size(), 2U);
+        BOOST_CHECK(loaded_txs.contains(tx_a->GetWitnessHash()));
+        BOOST_CHECK(loaded_txs.contains(tx_a_alt->GetWitnessHash()));
+    }
+
+    // Corrupted witness variant whose serialized txid differs from the DB key's txid must fail load.
+    {
+        std::unique_ptr<WalletDatabase> database = make_db_with_tx();
+        {
+            std::unique_ptr<DatabaseBatch> raw = database->MakeBatch();
+            BOOST_CHECK(raw->Write(std::make_pair(DBKeys::WTX_VARIANT, std::make_pair(tx_a->GetHash(), tx_b->GetWitnessHash())), TX_WITH_WITNESS(tx_b)));
+        }
+
+        ASSERT_DEBUG_LOG("Error: Corrupt tx record found: Corrupted witness variant, tx hash differs");
+        const std::shared_ptr<CWallet> wallet(new CWallet(m_node.chain.get(), "", std::move(database)));
+        BOOST_CHECK_EQUAL(wallet->PopulateWalletFromDB(error, warnings), DBErrors::CORRUPT);
+        LOCK(wallet->cs_wallet);
+        BOOST_CHECK(!wallet->mapWallet.contains(tx_a->GetHash()));
+    }
+
+    // Duplicate witness variant stored under a distinct DB wtxid key must fail load.
+    {
+        std::unique_ptr<WalletDatabase> database = make_db_with_tx();
+        const Wtxid duplicate_key_wtxid{Wtxid::FromUint256(uint256::ONE)};
+        BOOST_REQUIRE(duplicate_key_wtxid != tx_a->GetWitnessHash());
+        {
+            std::unique_ptr<DatabaseBatch> raw = database->MakeBatch();
+            BOOST_CHECK(raw->Write(std::make_pair(DBKeys::WTX_VARIANT, std::make_pair(tx_a->GetHash(), duplicate_key_wtxid)), TX_WITH_WITNESS(tx_a)));
+        }
+
+        ASSERT_DEBUG_LOG("Error: Corrupt tx record found: Duplicate witness variant");
+        const std::shared_ptr<CWallet> wallet(new CWallet(m_node.chain.get(), "", std::move(database)));
+        BOOST_CHECK_EQUAL(wallet->PopulateWalletFromDB(error, warnings), DBErrors::CORRUPT);
+        LOCK(wallet->cs_wallet);
+        BOOST_CHECK(!wallet->mapWallet.contains(tx_a->GetHash()));
     }
 }
 
