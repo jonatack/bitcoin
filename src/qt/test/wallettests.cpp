@@ -4,10 +4,13 @@
 
 #include <qt/test/wallettests.h>
 
+#include <addresstype.h>
 #include <chainparams.h>
+#include <consensus/amount.h>
 #include <interfaces/chain.h>
 #include <interfaces/node.h>
 #include <key_io.h>
+#include <policy/feerate.h>
 #include <qt/bitcoinamountfield.h>
 #include <qt/bitcoinunits.h>
 #include <qt/clientmodel.h>
@@ -29,8 +32,10 @@
 #include <validation.h>
 #include <wallet/coincontrol.h>
 #include <wallet/scan.h>
+#include <wallet/spend.h>
 #include <wallet/test/util.h>
 #include <wallet/wallet.h>
+#include <wallet/walletdb.h>
 
 #include <QAbstractButton>
 #include <QAction>
@@ -39,8 +44,10 @@
 #include <QClipboard>
 #include <QDialogButtonBox>
 #include <QListView>
+#include <QMessageBox>
 #include <QObject>
 #include <QPushButton>
+#include <QTableView>
 #include <QTextEdit>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -109,7 +116,7 @@ QModelIndex FindTx(const QAbstractItemModel& model, const Txid& txid)
 }
 
 //! Invoke bumpfee on txid and check results.
-void BumpFee(TransactionView& view, const Txid& txid, bool expectDisabled, std::string expectError, bool cancel)
+void BumpFee(TransactionView& view, const Txid& txid, bool expectDisabled, std::string expectError, bool cancel, Txid* bumped_txid_out = nullptr)
 {
     QTableView* table = view.findChild<QTableView*>("transactionView");
     QModelIndex index = FindTx(*table->selectionModel()->model(), txid);
@@ -124,6 +131,14 @@ void BumpFee(TransactionView& view, const Txid& txid, bool expectDisabled, std::
     QCOMPARE(action->isEnabled(), !expectDisabled);
 
     action->setEnabled(true);
+    QObject guard;
+    Txid bumped_txid;
+    bool emitted{false};
+    QObject::connect(&view, &TransactionView::bumpedFee, &guard, [&](const Txid& new_hash) {
+        emitted = true;
+        bumped_txid = new_hash;
+    });
+
     QString text;
     if (expectError.empty()) {
         ConfirmSend(&text, cancel ? QMessageBox::Cancel : QMessageBox::Yes);
@@ -131,7 +146,24 @@ void BumpFee(TransactionView& view, const Txid& txid, bool expectDisabled, std::
         ConfirmMessage(&text, 0ms);
     }
     action->trigger();
-    QVERIFY(text.indexOf(QString::fromStdString(expectError)) != -1);
+    if (expectError.empty()) {
+        QVERIFY(text.contains("Do you want to increase the fee?"));
+        QVERIFY(text.contains("Current fee:"));
+        QVERIFY(text.contains("Increase:"));
+        QVERIFY(text.contains("New fee:"));
+    } else {
+        QVERIFY(text.indexOf(QString::fromStdString(expectError)) != -1);
+    }
+
+    if (expectError.empty() && !cancel) {
+        QVERIFY(emitted);
+        QVERIFY(!bumped_txid.IsNull());
+        QVERIFY(bumped_txid != txid);
+    } else {
+        QVERIFY(!emitted);
+        QVERIFY(bumped_txid.IsNull());
+    }
+    if (bumped_txid_out) *bumped_txid_out = bumped_txid;
 }
 
 void CompareBalance(WalletModel& walletModel, CAmount expected_balance, QLabel* balance_label_to_check)
@@ -292,7 +324,11 @@ void TestGUI(interfaces::Node& node, const std::shared_ptr<CWallet>& wallet)
     // Call bumpfee. Test canceled fullrbf bump, canceled bip-125-rbf bump, passing bump, and then failing bump.
     BumpFee(transactionView, txid1, /*expectDisabled=*/false, /*expectError=*/{}, /*cancel=*/true);
     BumpFee(transactionView, txid2, /*expectDisabled=*/false, /*expectError=*/{}, /*cancel=*/true);
-    BumpFee(transactionView, txid2, /*expectDisabled=*/false, /*expectError=*/{}, /*cancel=*/false);
+    Txid bumped_txid2;
+    BumpFee(transactionView, txid2, /*expectDisabled=*/false, /*expectError=*/{}, /*cancel=*/false, &bumped_txid2);
+    QVERIFY(WITH_LOCK(wallet->cs_wallet, return wallet->GetWalletTx(bumped_txid2) != nullptr));
+    qApp->processEvents();
+    QVERIFY(FindTx(*transactionTableModel, bumped_txid2).isValid());
     BumpFee(transactionView, txid2, /*expectDisabled=*/true, /*expectError=*/"already bumped", /*cancel=*/false);
 
     // Check current balance on OverviewPage
@@ -434,6 +470,137 @@ void TestGUIWatchOnly(interfaces::Node& node, TestChain100Setup& test)
     QCOMPARE(psbt->GetVersion(), 0);
 }
 
+void TestGUIBumpFeeCommitPaths(interfaces::Node& node, TestChain100Setup& test)
+{
+    // Mine two extra blocks so m_coinbase_txns[5..6] are mature and untouched by earlier GUI tests.
+    for (int i = 0; i < 2; ++i) {
+        test.CreateAndProcessBlock({}, GetScriptForRawPubKey(test.coinbaseKey.GetPubKey()));
+    }
+
+    uint256 tip_hash;
+    int tip_height{0};
+    {
+        LOCK(Assert(test.m_node.chainman)->GetMutex());
+        const CChain& active{test.m_node.chainman->ActiveChain()};
+        tip_hash = active.Tip()->GetBlockHash();
+        tip_height = active.Height();
+    }
+
+    auto db{std::make_unique<wallet::FaultInjectingDatabase>()};
+    wallet::FaultInjectingDatabase* fail_db{db.get()};
+    auto wallet{std::make_shared<CWallet>(node.context()->chain.get(), "", std::move(db))};
+    {
+        LOCK(wallet->cs_wallet);
+        wallet->m_keypool_size = 1;
+        wallet->SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+        wallet->SetupDescriptorScriptPubKeyMans();
+        wallet->SetLastBlockProcessed(tip_height, tip_hash);
+    }
+    wallet::AddKey(*wallet, test.coinbaseKey);
+    SyncUpWallet(wallet, node);
+    wallet->SetBroadcastTransactions(true);
+
+    std::unique_ptr<const PlatformStyle> platformStyle(PlatformStyle::instantiate("other"));
+    MiniGUI mini_gui(node, platformStyle.get());
+    mini_gui.initModelForWallet(node, wallet, platformStyle.get());
+    WalletModel& walletModel = *mini_gui.walletModel;
+
+    auto commit_spend = [&](size_t cb_index) {
+        wallet::CCoinControl coin_control;
+        coin_control.Select(COutPoint{test.m_coinbase_txns.at(cb_index)->GetHash(), 0});
+        coin_control.m_allow_other_inputs = false;
+        coin_control.m_feerate.emplace(CFeeRate{10000});
+        coin_control.fOverrideFeeRate = true;
+        wallet::CRecipient recipient{PKHash{}, 10 * COIN, /*fSubtractFeeFromAmount=*/false};
+        CTransactionRef tx;
+        {
+            LOCK(wallet->cs_wallet);
+            auto res{wallet::CreateTransaction(*wallet, {recipient}, /*change_pos=*/std::nullopt, coin_control)};
+            assert(res);
+            tx = res->tx;
+        }
+        wallet->CommitTransaction(tx);
+        return tx->GetHash();
+    };
+
+    auto run_bump_with_commit_fault = [&](const Txid& txid, auto before_commit, Txid& new_hash, QString& msg_text, QMessageBox::Icon& msg_icon) {
+        msg_text.clear();
+        msg_icon = QMessageBox::NoIcon;
+        QTimer msg_timer;
+        msg_timer.setInterval(10);
+        QObject::connect(&msg_timer, &QTimer::timeout, [&]() {
+            for (QWidget* widget : QApplication::topLevelWidgets()) {
+                if (widget->inherits("QMessageBox") && !widget->inherits("SendConfirmationDialog") && widget->isVisible()) {
+                    QMessageBox* dialog = qobject_cast<QMessageBox*>(widget);
+                    msg_text = dialog->text();
+                    msg_icon = dialog->icon();
+                    QAbstractButton* button = dialog->button(QMessageBox::Ok);
+                    if (!button) button = dialog->defaultButton();
+                    QVERIFY(button != nullptr);
+                    button->click();
+                    msg_timer.stop();
+                    break;
+                }
+            }
+        });
+        QTimer::singleShot(0, [&]() {
+            for (QWidget* widget : QApplication::topLevelWidgets()) {
+                if (widget->inherits("SendConfirmationDialog") && widget->isVisible()) {
+                    SendConfirmationDialog* dialog = qobject_cast<SendConfirmationDialog*>(widget);
+                    before_commit();
+                    msg_timer.start();
+                    QAbstractButton* button = dialog->button(QMessageBox::Yes);
+                    button->setEnabled(true);
+                    button->click();
+                    break;
+                }
+            }
+        });
+        const bool ok{walletModel.bumpFee(txid, new_hash)};
+        qApp->processEvents();
+        return ok;
+    };
+
+    // Commit-stage failure displays a critical dialog and leaves new_hash null.
+    const Txid tx_fail_id{commit_spend(/*cb_index=*/5)};
+    {
+        Txid new_hash;
+        QString msg_text;
+        QMessageBox::Icon msg_icon;
+        const bool ok{run_bump_with_commit_fault(
+            tx_fail_id,
+            [&]() { QVERIFY(wallet->MarkReplaced(tx_fail_id, Txid::FromUint256(uint256::ONE))); },
+            new_hash,
+            msg_text,
+            msg_icon)};
+        QVERIFY(!ok);
+        QVERIFY(new_hash.IsNull());
+        QCOMPARE(msg_icon, QMessageBox::Critical);
+        QVERIFY(msg_text.contains("Could not commit transaction"));
+        QVERIFY(msg_text.contains("already bumped"));
+    }
+
+    // MarkReplaced DB write failure displays a warning dialog while returning true with the new txid.
+    const Txid tx_warn_id{commit_spend(/*cb_index=*/6)};
+    {
+        Txid new_hash;
+        QString msg_text;
+        QMessageBox::Icon msg_icon;
+        const bool ok{run_bump_with_commit_fault(
+            tx_warn_id,
+            [&]() { fail_db->FailNextWrite(wallet::DBKeys::TX, /*match_skip_count=*/1); },
+            new_hash,
+            msg_text,
+            msg_icon)};
+        QVERIFY(ok);
+        QVERIFY(!new_hash.IsNull());
+        QVERIFY(new_hash != tx_warn_id);
+        QCOMPARE(msg_icon, QMessageBox::Warning);
+        QVERIFY(msg_text.contains("Created new bumpfee transaction but could not mark the original transaction as replaced"));
+        QVERIFY(WITH_LOCK(wallet->cs_wallet, return wallet->GetWalletTx(new_hash) != nullptr));
+    }
+}
+
 void TestGUI(interfaces::Node& node)
 {
     // Set up wallet and chain with 105 blocks (5 mature blocks for spending).
@@ -452,6 +619,9 @@ void TestGUI(interfaces::Node& node)
     // Legacy watch-only wallet test
     // Verify PSBT creation.
     TestGUIWatchOnly(node, test);
+
+    // Commit-stage error and MarkReplaced warning paths in WalletModel::bumpFee.
+    TestGUIBumpFeeCommitPaths(node, test);
 }
 
 } // namespace
