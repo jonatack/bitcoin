@@ -14,6 +14,7 @@
 #include <txmempool.h>
 #include <util/feefrac.h>
 #include <util/not_null.h>
+#include <util/time.h>
 
 #include <cstdint>
 #include <memory>
@@ -45,6 +46,11 @@ struct CBlockTemplate
      * miner code.
      */
     CoinbaseTx m_coinbase_tx;
+    /**
+     * Block header timestamp at template creation. Unlike block.nTime, this
+     * is not modified by submitSolution().
+     */
+    NodeSeconds m_initial_time{};
 };
 
 /** Generate a new block, without valid proof-of-work */

@@ -4,6 +4,7 @@
 
 #include <node/block_template_manager.h>
 
+#include <arith_uint256.h>
 #include <chain.h>
 #include <consensus/amount.h>
 #include <consensus/params.h>
@@ -25,7 +26,9 @@
 #include <algorithm>
 #include <compare>
 #include <condition_variable>
+#include <cstdint>
 #include <numeric>
+#include <ratio>
 #include <utility>
 #include <vector>
 
@@ -122,7 +125,9 @@ std::unique_ptr<CBlockTemplate> BlockTemplateManager::WaitAndCreateNewBlock(
     auto now{SteadyClock::now()};
     const auto deadline = now + timeout;
     const MillisecondsDouble tick{1000};
-    const bool allow_min_difficulty{m_chainman.GetParams().GetConsensus().fPowAllowMinDifficultyBlocks};
+    const Consensus::Params& consensus{m_chainman.GetParams().GetConsensus()};
+    const auto min_diff_spacing{consensus.PowTargetSpacing() * 2};
+    const uint32_t min_diff_bits{UintToArith256(consensus.powLimit).GetCompact()};
 
     do {
         bool tip_changed{false};
@@ -151,12 +156,21 @@ std::unique_ptr<CBlockTemplate> BlockTemplateManager::WaitAndCreateNewBlock(
         // Must release m_tip_block_mutex before locking cs_main, to avoid deadlocks.
         LOCK(::cs_main);
 
-        // The difficulty rule requires a block timestamp strictly more
-        // than 20 minutes after the tip.
-        if (!tip_changed && allow_min_difficulty) {
-            const NodeClock::time_point tip_time{std::chrono::seconds{m_chainman.ActiveChain().Tip()->GetBlockTime()}};
-            if (NodeClock::now() >= tip_time + 20min + 1s) {
-                tip_changed = true;
+        // On networks with the testnet 20-minute minimum difficulty rule,
+        // return a new template once node time crosses strictly more than
+        // 2*nPowTargetSpacing past the tip, unless the current template already
+        // covers that state or the next block is at a difficulty adjustment
+        // boundary where the rule does not apply.
+        // Use the template's creation time rather than block.nTime, which
+        // submitSolution() may modify concurrently.
+        if (!tip_changed && consensus.fPowAllowMinDifficultyBlocks) {
+            const CBlockIndex* tip{Assert(m_chainman.ActiveChain().Tip())};
+            if ((tip->nHeight + 1) % consensus.DifficultyAdjustmentInterval() != 0) {
+                const NodeSeconds tip_time{tip->Time()};
+                if ((block_template.block.nBits != min_diff_bits || block_template.m_initial_time <= tip_time + min_diff_spacing) &&
+                    NodeClock::now() >= tip_time + min_diff_spacing + 1s) {
+                    tip_changed = true;
+                }
             }
         }
 
