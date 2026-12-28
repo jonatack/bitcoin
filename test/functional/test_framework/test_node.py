@@ -16,6 +16,8 @@ import re
 import subprocess
 import tempfile
 import time
+import unittest
+from unittest.mock import patch
 import urllib.parse
 import collections
 import sys
@@ -939,7 +941,7 @@ class TestNodeCLIAttr:
         return self.cli.send_cli(self.command, *args, **kwargs)
 
     def get_request(self, *args, **kwargs):
-        return lambda: self(*args, **kwargs)
+        return lambda cli=self.cli: cli.send_cli(self.command, *args, **kwargs)
 
 
 def arg_to_cli(arg):
@@ -975,7 +977,7 @@ class TestNodeCLI():
         results = []
         for request in requests:
             try:
-                results.append(dict(result=request()))
+                results.append(dict(result=request(self)))
             except JSONRPCException as e:
                 results.append(dict(error=e))
         return results
@@ -1030,3 +1032,43 @@ class TestNodeCLI():
             return json.loads(cli_stdout, parse_float=decimal.Decimal)
         except (json.JSONDecodeError, decimal.InvalidOperation):
             return cli_stdout.rstrip("\n")
+
+
+class TestFrameworkTestNodeCLI(unittest.TestCase):
+    def test_batch_dispatches_to_receiving_cli(self):
+        cli0 = TestNodeCLI(binaries=None)
+        cli1 = TestNodeCLI(binaries=None)
+        wallet_cli = cli1("-rpcwallet=w1")
+        calls = []
+
+        def make_fake_send_cli(target, results):
+            def fake_send_cli(clicommand=None, *args, **kwargs):
+                calls.append((target, target.options, clicommand, args, kwargs))
+                result = results.pop(0)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return fake_send_cli
+
+        err = JSONRPCException({"code": -26, "message": "tx rejected"})
+        with patch.object(cli0, "send_cli", side_effect=make_fake_send_cli(cli0, ["direct"])), \
+             patch.object(cli1, "send_cli", side_effect=make_fake_send_cli(cli1, ["txid1", err])), \
+             patch.object(wallet_cli, "send_cli", side_effect=make_fake_send_cli(wallet_cli, ["w1"])):
+            reqs = [
+                cli0.sendrawtransaction.get_request("deadbeef", maxfeerate=0),
+                cli0.sendrawtransaction.get_request("badtx"),
+            ]
+            # Requests created from cli0 must execute on the receiving cli1, not cli0.
+            self.assertEqual(cli1.batch(reqs), [{"result": "txid1"}, {"error": err}])
+            # Wallet-scoped TestNodeCLI uses its own options rather than the originating CLI's.
+            wallet_req = cli0("-rpcwallet=w0").getwalletinfo.get_request()
+            self.assertEqual(wallet_cli.batch([wallet_req]), [{"result": "w1"}])
+            # Direct invocation without an explicit receiver still defaults to the originating CLI.
+            self.assertEqual(cli0.getblockcount.get_request()(), "direct")
+
+        self.assertEqual(calls, [
+            (cli1, [], "sendrawtransaction", ("deadbeef",), {"maxfeerate": 0}),
+            (cli1, [], "sendrawtransaction", ("badtx",), {}),
+            (wallet_cli, ["-rpcwallet=w1"], "getwalletinfo", (), {}),
+            (cli0, [], "getblockcount", (), {}),
+        ])
