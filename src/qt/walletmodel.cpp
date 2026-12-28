@@ -537,6 +537,10 @@ bool WalletModel::bumpFee(Txid hash, Txid& new_hash)
         return false;
     }
     new_hash = tx->GetHash();
+    if (commit->warning) {
+        QMessageBox::warning(nullptr, tr("Fee bump warning"),
+            QString::fromStdString(commit->warning->translated));
+    }
     return true;
 }
 
