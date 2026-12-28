@@ -51,8 +51,8 @@
 
 #else
 
-// Expands to a forward declaration so the trailing
-// ';' at the call site is a valid declaration
+// Use a forward declaration to avoid an empty-declaration (-Wextra-semi)
+// warning at the call site.
 #define TRACEPOINT_SEMAPHORE(context, event) struct bitcoin_tracepoint_semaphore_##context##_##event
 #define TRACEPOINT_ACTIVE(context, event) false
 #define TRACEPOINT(context, ...)
