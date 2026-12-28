@@ -105,9 +105,10 @@ public:
     CPartialMerkleTree();
 
     /**
-     * extract the matching txid's represented by this partial merkle tree
+     * Extract the matching txids represented by this partial merkle tree
      * and their respective indices within the partial tree.
-     * returns the merkle root, or 0 in case of failure
+     * Clears both output vectors on entry and leaves them empty on failure.
+     * Returns the merkle root, or 0 in case of failure.
      */
     uint256 ExtractMatches(std::vector<Txid> &vMatch, std::vector<unsigned int> &vnIndex);
 

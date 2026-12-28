@@ -174,14 +174,13 @@ uint256 CPartialMerkleTree::ExtractMatches(std::vector<Txid> &vMatch, std::vecto
     // traverse the partial tree
     unsigned int nBitsUsed = 0, nHashUsed = 0;
     uint256 hashMerkleRoot = TraverseAndExtract(nHeight, 0, nBitsUsed, nHashUsed, vMatch, vnIndex);
-    // verify that no problems occurred during the tree traversal
-    if (fBad)
+    // verify that no problems occurred during the tree traversal,
+    // that all bits were consumed (except for the padding caused by serializing it as a byte sequence),
+    // and that all hashes were consumed
+    if (fBad || CeilDiv(nBitsUsed, 8u) != CeilDiv(vBits.size(), 8u) || nHashUsed != vHash.size()) {
+        vMatch.clear();
+        vnIndex.clear();
         return uint256();
-    // verify that all bits were consumed (except for the padding caused by serializing it as a byte sequence)
-    if (CeilDiv(nBitsUsed, 8u) != CeilDiv(vBits.size(), 8u))
-        return uint256();
-    // verify that all hashes were consumed
-    if (nHashUsed != vHash.size())
-        return uint256();
+    }
     return hashMerkleRoot;
 }
