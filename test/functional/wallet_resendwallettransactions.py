@@ -176,9 +176,6 @@ class ResendWalletTransactionsTest(BitcoinTestFramework):
         block_time = int(time.time()) + 6 * 60
         node.setmocktime(block_time)
         self.generateblock(node, output="raw(55)", transactions=[])
-
-        # Set correct m_best_block_time, which is used in ResubmitWalletTransactions
-        node.syncwithvalidationinterfacequeue()
         now = int(time.time())
 
         # Transaction should not be rebroadcast within first 12 hours
@@ -201,7 +198,6 @@ class ResendWalletTransactionsTest(BitcoinTestFramework):
         self.log.info("Chain of unconfirmed not-in-mempool txs are rebroadcast")
         # We cannot predict the ordering in mapWallet of parent and child, so
         # try a few times to get both.
-        evict_time = 0
         for _ in range(10):
             child_inputs = [{"txid": txid, "vout": 0}]
             child_txid = node.sendall(recipients=[addr], inputs=child_inputs)["txid"]
@@ -212,8 +208,6 @@ class ResendWalletTransactionsTest(BitcoinTestFramework):
             block_time = entry_time + 5 * 60 + 1
             node.setmocktime(block_time)
             self.generateblock(node, output="raw(55)", transactions=[])
-            # Set correct m_best_block_time, which is used in ResubmitWalletTransactions
-            node.syncwithvalidationinterfacequeue()
 
             evict_time = block_time + 60 * 60 * DEFAULT_MEMPOOL_EXPIRY_HOURS + 5
             # Flush out currently scheduled resubmit attempt now so that there can't be one right between eviction and check.
@@ -257,7 +251,6 @@ class ResendWalletTransactionsTest(BitcoinTestFramework):
         self.log.info("Create a block without the transaction")
         node.bumpmocktime(6 * 60)
         self.generateblock(node, output="raw(55)", transactions=[])
-        node.syncwithvalidationinterfacequeue()
 
         self.log.info("Connect p2p who hasn't seen the tx")
         peer = node.add_p2p_connection(P2PTxInvStore())
