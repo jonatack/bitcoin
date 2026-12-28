@@ -1100,6 +1100,7 @@ BOOST_AUTO_TEST_CASE(spends_witness_prog_p2sh_p2a)
     const CScript p2sh_p2a{GetScriptForDestination(ScriptHash{p2a})};
     BOOST_CHECK_EQUAL(Solver(p2sh_p2a, sol_dummy), TxoutType::SCRIPTHASH);
     BOOST_CHECK(SpendsWitnessProg(p2sh_p2a, CScript{} << ToByteVector(p2a)));
+    BOOST_CHECK(!SpendsWitnessProg(p2sh_p2a));
 }
 
 // Undefined version 1 witness program.
@@ -1146,6 +1147,123 @@ BOOST_AUTO_TEST_CASE(spends_witness_prog_p2sh_unknown_versions)
         BOOST_CHECK(SpendsWitnessProg(p2sh_unknown, CScript{} << ToByteVector(unknown)));
         BOOST_CHECK(!SpendsWitnessProg(p2sh_unknown));
     }
+}
+
+BOOST_AUTO_TEST_CASE(spends_witness_prog_p2sh_invalid_scriptsig)
+{
+    const CPubKey pubkey{GenerateRandomKey().GetPubKey()};
+    const CScript p2wpkh{GetScriptForDestination(WitnessV0KeyHash{pubkey})};
+    const CScript p2sh_p2wpkh{GetScriptForDestination(ScriptHash{p2wpkh})};
+
+    // Failing EvalScript returns false even if a witness program was pushed onto the stack first.
+    BOOST_CHECK(!SpendsWitnessProg(p2sh_p2wpkh, CScript{} << ToByteVector(p2wpkh) << OP_RETURN));
+    // Non-empty scriptSig that evaluates to an empty stack returns false.
+    BOOST_CHECK(!SpendsWitnessProg(p2sh_p2wpkh, CScript{} << OP_1 << OP_DROP));
+}
+
+BOOST_AUTO_TEST_CASE(spends_witness_prog_coinbase)
+{
+    const CPubKey pubkey{GenerateRandomKey().GetPubKey()};
+    const CScript p2wpkh{GetScriptForDestination(WitnessV0KeyHash{pubkey})};
+
+    CCoinsViewCache coins{&CoinsViewEmpty::Get()};
+    coins.AddCoin(COutPoint{}, Coin{CTxOut{0, p2wpkh}, /*nHeightIn=*/1, /*fCoinBaseIn=*/false}, /*possible_overwrite=*/false);
+
+    const CTransaction tx_coinbase{
+        /*inputs=*/{CTxIn{COutPoint{}}},
+        /*outputs=*/{},
+    };
+    BOOST_REQUIRE(tx_coinbase.IsCoinBase());
+    BOOST_CHECK(!::SpendsNonAnchorWitnessProg(tx_coinbase, coins));
+
+    // A non-coinbase transaction referencing the same outpoint is not skipped.
+    const CTransaction tx_non_coinbase{
+        /*inputs=*/{CTxIn{COutPoint{}}, CTxIn{COutPoint{}}},
+        /*outputs=*/{},
+    };
+    BOOST_REQUIRE(!tx_non_coinbase.IsCoinBase());
+    BOOST_CHECK(::SpendsNonAnchorWitnessProg(tx_non_coinbase, coins));
+}
+
+BOOST_AUTO_TEST_CASE(spends_witness_prog_missing_prevout)
+{
+    const CPubKey pubkey{GenerateRandomKey().GetPubKey()};
+    const CScript p2wpkh{GetScriptForDestination(WitnessV0KeyHash{pubkey})};
+    const CTransaction tx_create{
+        /*inputs=*/{},
+        /*outputs=*/{CTxOut{0, p2wpkh}},
+    };
+    const COutPoint outpoint{tx_create.GetHash(), 0};
+    const CTransaction tx_spend{
+        /*inputs=*/{CTxIn{outpoint}},
+        /*outputs=*/{},
+    };
+
+    // Absent prevout returns false.
+    CCoinsViewCache coins{&CoinsViewEmpty::Get()};
+    BOOST_CHECK(!::SpendsNonAnchorWitnessProg(tx_spend, coins));
+
+    // Once added it returns true; once spent it returns false again.
+    AddCoins(coins, tx_create, /*nHeight=*/0, /*check=*/false);
+    BOOST_CHECK(::SpendsNonAnchorWitnessProg(tx_spend, coins));
+    BOOST_REQUIRE(coins.SpendCoin(outpoint));
+    BOOST_CHECK(!::SpendsNonAnchorWitnessProg(tx_spend, coins));
+}
+
+BOOST_AUTO_TEST_CASE(spends_witness_prog_multi_input)
+{
+    const CPubKey pubkey{GenerateRandomKey().GetPubKey()};
+    const CScript p2pkh{GetScriptForDestination(PKHash{pubkey})};
+    const CScript p2a{GetScriptForDestination(PayToAnchor{})};
+    const CScript non_witness_redeem{CScript{} << OP_1 << OP_CHECKSIG};
+    const CScript p2sh_non_witness{GetScriptForDestination(ScriptHash{non_witness_redeem})};
+    const CScript p2wpkh{GetScriptForDestination(WitnessV0KeyHash{pubkey})};
+    const CScript p2sh_p2wpkh{GetScriptForDestination(ScriptHash{p2wpkh})};
+    const CScript p2tr{GetScriptForDestination(WitnessV1Taproot{XOnlyPubKey{pubkey}})};
+
+    const CTransaction tx_funding{
+        /*inputs=*/{},
+        /*outputs=*/{
+            CTxOut{0, p2pkh},
+            CTxOut{0, p2a},
+            CTxOut{0, p2sh_non_witness},
+            CTxOut{0, p2wpkh},
+            CTxOut{0, p2sh_p2wpkh},
+            CTxOut{0, p2tr},
+        },
+    };
+    CCoinsViewCache coins{&CoinsViewEmpty::Get()};
+    AddCoins(coins, tx_funding, /*nHeight=*/0, /*check=*/false);
+
+    const auto outpoint{[&](uint32_t n) { return COutPoint{tx_funding.GetHash(), n}; }};
+    const COutPoint out_p2pkh{outpoint(0)};
+    const COutPoint out_p2a{outpoint(1)};
+    const COutPoint out_p2sh_non_witness{outpoint(2)};
+    const COutPoint out_p2wpkh{outpoint(3)};
+    const COutPoint out_p2sh_p2wpkh{outpoint(4)};
+    const COutPoint out_p2tr{outpoint(5)};
+    const COutPoint out_missing{tx_funding.GetHash(), 99};
+
+    const auto spends_inputs{[&](const std::vector<CTxIn>& inputs) {
+        const CTransaction tx{inputs, /*outputs=*/{}};
+        return ::SpendsNonAnchorWitnessProg(tx, coins);
+    }};
+
+    // All non-witness / anchor inputs return false.
+    BOOST_CHECK(!spends_inputs({
+        CTxIn{out_p2pkh},
+        CTxIn{out_p2a},
+        CTxIn{out_p2sh_non_witness, CScript{} << OP_0 << ToByteVector(non_witness_redeem)},
+    }));
+
+    // Earlier non-witness, anchor, invalid/empty P2SH, and missing inputs continue to later witness inputs.
+    BOOST_CHECK(spends_inputs({CTxIn{out_p2pkh}, CTxIn{out_p2wpkh}}));
+    BOOST_CHECK(spends_inputs({CTxIn{out_p2a}, CTxIn{out_p2tr}}));
+    BOOST_CHECK(spends_inputs({CTxIn{out_p2sh_p2wpkh}, CTxIn{out_p2wpkh}}));
+    BOOST_CHECK(spends_inputs({CTxIn{out_p2sh_p2wpkh, CScript{} << ToByteVector(p2wpkh) << OP_RETURN}, CTxIn{out_p2wpkh}}));
+    BOOST_CHECK(spends_inputs({CTxIn{out_p2sh_non_witness, CScript{} << OP_0 << ToByteVector(non_witness_redeem)},
+                               CTxIn{out_p2sh_p2wpkh, CScript{} << ToByteVector(p2wpkh)}}));
+    BOOST_CHECK(spends_inputs({CTxIn{out_missing}, CTxIn{out_p2wpkh}}));
 }
 
 BOOST_AUTO_TEST_CASE(tx_malformed_serialization)
