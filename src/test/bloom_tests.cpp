@@ -241,9 +241,12 @@ BOOST_AUTO_TEST_CASE(merkle_block_1)
     std::vector<Txid> vMatched;
     std::vector<unsigned int> vIndex;
     BOOST_CHECK(merkleBlock.txn.ExtractMatches(vMatched, vIndex) == block.hashMerkleRoot);
-    BOOST_CHECK(vMatched.size() == merkleBlock.vMatchedTxn.size());
-    for (unsigned int i = 0; i < vMatched.size(); i++)
-        BOOST_CHECK(vMatched[i] == merkleBlock.vMatchedTxn[i].second);
+    BOOST_REQUIRE_EQUAL(vMatched.size(), merkleBlock.vMatchedTxn.size());
+    BOOST_REQUIRE_EQUAL(vIndex.size(), merkleBlock.vMatchedTxn.size());
+    for (unsigned int i = 0; i < vMatched.size(); i++) {
+        BOOST_CHECK_EQUAL(vMatched[i], merkleBlock.vMatchedTxn[i].second);
+        BOOST_CHECK_EQUAL(vIndex[i], merkleBlock.vMatchedTxn[i].first);
+    }
 
     // Also match the 8th transaction
     filter.insert(uint256{"dd1fd2a6fc16404faf339881a90adbde7f4f728691ac62e8f168809cdfae1053"});
@@ -258,9 +261,12 @@ BOOST_AUTO_TEST_CASE(merkle_block_1)
     BOOST_CHECK(merkleBlock.vMatchedTxn[0].first == 7);
 
     BOOST_CHECK(merkleBlock.txn.ExtractMatches(vMatched, vIndex) == block.hashMerkleRoot);
-    BOOST_CHECK(vMatched.size() == merkleBlock.vMatchedTxn.size());
-    for (unsigned int i = 0; i < vMatched.size(); i++)
-        BOOST_CHECK(vMatched[i] == merkleBlock.vMatchedTxn[i].second);
+    BOOST_REQUIRE_EQUAL(vMatched.size(), merkleBlock.vMatchedTxn.size());
+    BOOST_REQUIRE_EQUAL(vIndex.size(), merkleBlock.vMatchedTxn.size());
+    for (unsigned int i = 0; i < vMatched.size(); i++) {
+        BOOST_CHECK_EQUAL(vMatched[i], merkleBlock.vMatchedTxn[i].second);
+        BOOST_CHECK_EQUAL(vIndex[i], merkleBlock.vMatchedTxn[i].first);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(merkle_block_2)
@@ -289,9 +295,12 @@ BOOST_AUTO_TEST_CASE(merkle_block_2)
     std::vector<Txid> vMatched;
     std::vector<unsigned int> vIndex;
     BOOST_CHECK(merkleBlock.txn.ExtractMatches(vMatched, vIndex) == block.hashMerkleRoot);
-    BOOST_CHECK(vMatched.size() == merkleBlock.vMatchedTxn.size());
-    for (unsigned int i = 0; i < vMatched.size(); i++)
-        BOOST_CHECK(vMatched[i] == merkleBlock.vMatchedTxn[i].second);
+    BOOST_REQUIRE_EQUAL(vMatched.size(), merkleBlock.vMatchedTxn.size());
+    BOOST_REQUIRE_EQUAL(vIndex.size(), merkleBlock.vMatchedTxn.size());
+    for (unsigned int i = 0; i < vMatched.size(); i++) {
+        BOOST_CHECK_EQUAL(vMatched[i], merkleBlock.vMatchedTxn[i].second);
+        BOOST_CHECK_EQUAL(vIndex[i], merkleBlock.vMatchedTxn[i].first);
+    }
 
     // Match an output from the second transaction (the pubkey for address 1DZTzaBHUDM7T3QvUKBz4qXMRpkg8jsfB5)
     // This should match the third transaction because it spends the output matched
@@ -315,9 +324,12 @@ BOOST_AUTO_TEST_CASE(merkle_block_2)
     BOOST_CHECK(merkleBlock.vMatchedTxn[3].first == 3);
 
     BOOST_CHECK(merkleBlock.txn.ExtractMatches(vMatched, vIndex) == block.hashMerkleRoot);
-    BOOST_CHECK(vMatched.size() == merkleBlock.vMatchedTxn.size());
-    for (unsigned int i = 0; i < vMatched.size(); i++)
-        BOOST_CHECK(vMatched[i] == merkleBlock.vMatchedTxn[i].second);
+    BOOST_REQUIRE_EQUAL(vMatched.size(), merkleBlock.vMatchedTxn.size());
+    BOOST_REQUIRE_EQUAL(vIndex.size(), merkleBlock.vMatchedTxn.size());
+    for (unsigned int i = 0; i < vMatched.size(); i++) {
+        BOOST_CHECK_EQUAL(vMatched[i], merkleBlock.vMatchedTxn[i].second);
+        BOOST_CHECK_EQUAL(vIndex[i], merkleBlock.vMatchedTxn[i].first);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(merkle_block_2_with_update_none)
@@ -346,9 +358,12 @@ BOOST_AUTO_TEST_CASE(merkle_block_2_with_update_none)
     std::vector<Txid> vMatched;
     std::vector<unsigned int> vIndex;
     BOOST_CHECK(merkleBlock.txn.ExtractMatches(vMatched, vIndex) == block.hashMerkleRoot);
-    BOOST_CHECK(vMatched.size() == merkleBlock.vMatchedTxn.size());
-    for (unsigned int i = 0; i < vMatched.size(); i++)
-        BOOST_CHECK(vMatched[i] == merkleBlock.vMatchedTxn[i].second);
+    BOOST_REQUIRE_EQUAL(vMatched.size(), merkleBlock.vMatchedTxn.size());
+    BOOST_REQUIRE_EQUAL(vIndex.size(), merkleBlock.vMatchedTxn.size());
+    for (unsigned int i = 0; i < vMatched.size(); i++) {
+        BOOST_CHECK_EQUAL(vMatched[i], merkleBlock.vMatchedTxn[i].second);
+        BOOST_CHECK_EQUAL(vIndex[i], merkleBlock.vMatchedTxn[i].first);
+    }
 
     // Match an output from the second transaction (the pubkey for address 1DZTzaBHUDM7T3QvUKBz4qXMRpkg8jsfB5)
     // This should not match the third transaction though it spends the output matched
@@ -369,9 +384,12 @@ BOOST_AUTO_TEST_CASE(merkle_block_2_with_update_none)
     BOOST_CHECK(merkleBlock.vMatchedTxn[2].first == 3);
 
     BOOST_CHECK(merkleBlock.txn.ExtractMatches(vMatched, vIndex) == block.hashMerkleRoot);
-    BOOST_CHECK(vMatched.size() == merkleBlock.vMatchedTxn.size());
-    for (unsigned int i = 0; i < vMatched.size(); i++)
-        BOOST_CHECK(vMatched[i] == merkleBlock.vMatchedTxn[i].second);
+    BOOST_REQUIRE_EQUAL(vMatched.size(), merkleBlock.vMatchedTxn.size());
+    BOOST_REQUIRE_EQUAL(vIndex.size(), merkleBlock.vMatchedTxn.size());
+    for (unsigned int i = 0; i < vMatched.size(); i++) {
+        BOOST_CHECK_EQUAL(vMatched[i], merkleBlock.vMatchedTxn[i].second);
+        BOOST_CHECK_EQUAL(vIndex[i], merkleBlock.vMatchedTxn[i].first);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(merkle_block_3_and_serialize)
@@ -399,9 +417,12 @@ BOOST_AUTO_TEST_CASE(merkle_block_3_and_serialize)
     std::vector<Txid> vMatched;
     std::vector<unsigned int> vIndex;
     BOOST_CHECK(merkleBlock.txn.ExtractMatches(vMatched, vIndex) == block.hashMerkleRoot);
-    BOOST_CHECK(vMatched.size() == merkleBlock.vMatchedTxn.size());
-    for (unsigned int i = 0; i < vMatched.size(); i++)
-        BOOST_CHECK(vMatched[i] == merkleBlock.vMatchedTxn[i].second);
+    BOOST_REQUIRE_EQUAL(vMatched.size(), merkleBlock.vMatchedTxn.size());
+    BOOST_REQUIRE_EQUAL(vIndex.size(), merkleBlock.vMatchedTxn.size());
+    for (unsigned int i = 0; i < vMatched.size(); i++) {
+        BOOST_CHECK_EQUAL(vMatched[i], merkleBlock.vMatchedTxn[i].second);
+        BOOST_CHECK_EQUAL(vIndex[i], merkleBlock.vMatchedTxn[i].first);
+    }
 
     DataStream merkleStream{};
     merkleStream << merkleBlock;
@@ -436,9 +457,12 @@ BOOST_AUTO_TEST_CASE(merkle_block_4)
     std::vector<Txid> vMatched;
     std::vector<unsigned int> vIndex;
     BOOST_CHECK(merkleBlock.txn.ExtractMatches(vMatched, vIndex) == block.hashMerkleRoot);
-    BOOST_CHECK(vMatched.size() == merkleBlock.vMatchedTxn.size());
-    for (unsigned int i = 0; i < vMatched.size(); i++)
-        BOOST_CHECK(vMatched[i] == merkleBlock.vMatchedTxn[i].second);
+    BOOST_REQUIRE_EQUAL(vMatched.size(), merkleBlock.vMatchedTxn.size());
+    BOOST_REQUIRE_EQUAL(vIndex.size(), merkleBlock.vMatchedTxn.size());
+    for (unsigned int i = 0; i < vMatched.size(); i++) {
+        BOOST_CHECK_EQUAL(vMatched[i], merkleBlock.vMatchedTxn[i].second);
+        BOOST_CHECK_EQUAL(vIndex[i], merkleBlock.vMatchedTxn[i].first);
+    }
 
     // Also match the 4th transaction
     filter.insert(uint256{"02981fa052f0481dbc5868f4fc2166035a10f27a03cfd2de67326471df5bc041"});
@@ -453,9 +477,12 @@ BOOST_AUTO_TEST_CASE(merkle_block_4)
     BOOST_CHECK(merkleBlock.vMatchedTxn[1] == pair);
 
     BOOST_CHECK(merkleBlock.txn.ExtractMatches(vMatched, vIndex) == block.hashMerkleRoot);
-    BOOST_CHECK(vMatched.size() == merkleBlock.vMatchedTxn.size());
-    for (unsigned int i = 0; i < vMatched.size(); i++)
-        BOOST_CHECK(vMatched[i] == merkleBlock.vMatchedTxn[i].second);
+    BOOST_REQUIRE_EQUAL(vMatched.size(), merkleBlock.vMatchedTxn.size());
+    BOOST_REQUIRE_EQUAL(vIndex.size(), merkleBlock.vMatchedTxn.size());
+    for (unsigned int i = 0; i < vMatched.size(); i++) {
+        BOOST_CHECK_EQUAL(vMatched[i], merkleBlock.vMatchedTxn[i].second);
+        BOOST_CHECK_EQUAL(vIndex[i], merkleBlock.vMatchedTxn[i].first);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(merkle_block_4_test_p2pubkey_only)
