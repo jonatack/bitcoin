@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <node/psbt.h>
+#include <primitives/transaction.h>
 #include <psbt.h>
 #include <pubkey.h>
 #include <script/script.h>
@@ -12,6 +13,7 @@
 #include <test/util/random.h>
 #include <util/check.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -150,4 +152,38 @@ FUZZ_TARGET(psbt)
     psbt_mut.unknown.insert(psbt_merge.unknown.begin(), psbt_merge.unknown.end());
 
     RemoveUnnecessaryTransactions(psbt_mut);
+
+    // Mirror joinpsbts: add the inputs of both PSBTs to a blank PSBTv0. The loops
+    // above add inputs that are usually already present (or of another version),
+    // so they rarely reach the PSBTv0 branch of AddInput.
+    PartiallySignedTransaction psbt_join{CMutableTransaction{}, /*version=*/0};
+    const auto join_inputs{[&psbt_join](const PartiallySignedTransaction& psbt_from) {
+        for (const PSBTInput& psbt_in : psbt_from.inputs) {
+            const bool is_dup{std::ranges::any_of(psbt_join.inputs, [&](const PSBTInput& in) {
+                return in.prev_txid == psbt_in.prev_txid && in.prev_out == psbt_in.prev_out;
+            })};
+            const bool expect_added{psbt_in.GetVersion() == 0 && !is_dup};
+            const size_t num_inputs{psbt_join.inputs.size()};
+            Assert(psbt_join.AddInput(psbt_in) == expect_added);
+            Assert(psbt_join.inputs.size() == num_inputs + (expect_added ? 1 : 0));
+            if (!expect_added) continue;
+
+            // All signatures and MuSig2 signing-session data are dropped...
+            const PSBTInput& added{psbt_join.inputs.back()};
+            Assert(!added.HasSignatures());
+            Assert(added.m_musig2_pubnonces.empty());
+            // ...and everything else is preserved.
+            PSBTInput expected{psbt_in};
+            expected.partial_sigs.clear();
+            expected.final_script_sig.clear();
+            expected.final_script_witness = {};
+            expected.m_tap_key_sig.clear();
+            expected.m_tap_script_sigs.clear();
+            expected.m_musig2_pubnonces.clear();
+            expected.m_musig2_partial_sigs.clear();
+            Assert(added == expected);
+        }
+    }};
+    join_inputs(psbt);
+    join_inputs(psbt_merge);
 }
