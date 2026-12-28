@@ -346,6 +346,7 @@ bool SignTransaction(CWallet& wallet, CMutableTransaction& mtx) {
 
 util::Expected<BumpCommitResult, WalletError> CommitTransaction(CWallet& wallet, const Txid& txid, CTransactionRef tx)
 {
+    Assert(tx);
     LOCK(wallet.cs_wallet);
     auto it = txid.IsNull() ? wallet.mapWallet.end() : wallet.mapWallet.find(txid);
     if (it == wallet.mapWallet.end()) {
@@ -362,7 +363,7 @@ util::Expected<BumpCommitResult, WalletError> CommitTransaction(CWallet& wallet,
     wallet.CommitTransaction(tx, oldWtx.GetHash(), oldWtx.m_comment, oldWtx.m_comment_to, oldWtx.m_messages, oldWtx.m_payment_requests);
 
     // mark the original tx as bumped
-    BumpCommitResult result{.warning = std::nullopt};
+    BumpCommitResult result;
     if (!wallet.MarkReplaced(oldWtx.GetHash(), tx->GetHash())) {
         result.warning = Untranslated("Created new bumpfee transaction but could not mark the original transaction as replaced");
     }

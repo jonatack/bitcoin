@@ -63,14 +63,14 @@ struct CreatedTransactionResult
 //! Bump transaction returned by feebumper::CreateRateBumpTransaction
 struct BumpTransactionResult {
     //! The fee the original transaction pays
-    CAmount old_fee;
+    CAmount old_fee{0};
     //! The fee that the bump transaction pays
-    CAmount new_fee;
+    CAmount new_fee{0};
     //! The bump transaction itself
     CMutableTransaction mtx;
 };
 
-//! Committed bump transaction returned by feebumper::CommitTransaction
+//! Result of committing a bump transaction via feebumper::CommitTransaction
 struct BumpCommitResult {
     //! Potential warnings when committing, namely if the transaction could not be marked as replaced
     std::optional<bilingual_str> warning;
@@ -97,7 +97,6 @@ enum class WalletErrorCode {
     UnknownTransaction,
 
     //! TODO Add correct descriptions to each error.
-    //! At the moment only used by ImportDescriptors.
     InvalidDescriptor,
     InvalidParameter,
     MiscError,

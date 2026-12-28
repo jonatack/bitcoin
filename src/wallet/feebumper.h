@@ -10,7 +10,6 @@
 #include <script/interpreter.h>
 #include <util/check.h>
 #include <util/expected.h>
-#include <util/translation.h>
 #include <wallet/types.h>
 
 class uint256;

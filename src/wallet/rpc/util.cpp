@@ -7,6 +7,7 @@
 #include <common/url.h>
 #include <rpc/util.h>
 #include <util/any.h>
+#include <util/check.h>
 #include <util/translation.h>
 #include <wallet/context.h>
 #include <wallet/wallet.h>
@@ -165,15 +166,16 @@ void HandleWalletError(const std::shared_ptr<CWallet>& wallet, DatabaseStatus& s
 
 RPCErrorCode HandleWalletErrorCode(const WalletErrorCode code)
 {
-    switch(code) {
+    switch (code) {
+        case WalletErrorCode::GenericError: return RPC_WALLET_ERROR;
         case WalletErrorCode::UnlockNeeded: return RPC_WALLET_UNLOCK_NEEDED;
         case WalletErrorCode::PassphraseIncorrect: return RPC_WALLET_PASSPHRASE_INCORRECT;
         case WalletErrorCode::UnknownTransaction: return RPC_INVALID_ADDRESS_OR_KEY;
         case WalletErrorCode::InvalidDescriptor: return RPC_INVALID_ADDRESS_OR_KEY;
         case WalletErrorCode::InvalidParameter: return RPC_INVALID_PARAMETER;
         case WalletErrorCode::MiscError: return RPC_MISC_ERROR;
-        default: return RPC_WALLET_ERROR;
-    }
+    } // no default case, so the compiler can warn about missing cases
+    NONFATAL_UNREACHABLE();
 }
 
 void AppendLastProcessedBlock(UniValue& entry, const CWallet& wallet)
