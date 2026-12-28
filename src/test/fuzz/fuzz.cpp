@@ -41,7 +41,18 @@
 #endif
 
 #if defined(PROVIDE_FUZZ_MAIN_FUNCTION) && defined(__AFL_FUZZ_INIT)
+// AFL++'s __AFL_FUZZ_INIT() macro ends with a trailing semicolon, so the
+// documented call-site semicolon triggers Clang's -Wextra-semi. Suppress the
+// warning locally rather than dropping ';' so this keeps building if AFL++
+// ever omits its internal semicolon.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wextra-semi"
+#endif
 __AFL_FUZZ_INIT();
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 #endif
 
 /**
