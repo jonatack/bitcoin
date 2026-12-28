@@ -197,8 +197,10 @@ class EstimateFeeTest(BitcoinTestFramework):
 
     def broadcast_batch(self, requests):
         for node in self.nodes:
-            for response in node.batch(requests):
-                assert "result" in response, response
+            responses = node.batch(requests)
+            assert_equal(len(responses), len(requests))
+            for response in responses:
+                assert response.get("error") is None and "result" in response, f"node {node.index}: {response}"
 
     def transact_and_mine(self, numblocks, mining_node):
         min_fee = MIN_BUCKET_FEERATE
