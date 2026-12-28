@@ -201,7 +201,7 @@ extern "C" int LLVMFuzzerInitialize(int* argc, char*** argv)
 #pragma GCC diagnostic pop
 #endif
 
-#if defined(PROVIDE_FUZZ_MAIN_FUNCTION)
+#if defined(PROVIDE_FUZZ_MAIN_FUNCTION) && !defined(__AFL_LOOP)
 static bool read_stdin(std::vector<uint8_t>& data)
 {
     std::istream::char_type buffer[1024];
