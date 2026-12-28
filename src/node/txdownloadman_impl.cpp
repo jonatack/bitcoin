@@ -475,6 +475,11 @@ node::RejectedTxTodo TxDownloadManagerImpl::MempoolRejectedTx(const CTransaction
                          ptx->GetHash().ToString(), ptx->GetWitnessHash().ToString());
                 package_to_validate = Find1P1CPackage(ptx, nodeid);
             }
+            // Forget only wtxid announcements: what was rejected is this wtxid (for its feerate), while a
+            // txid announcement (e.g. for an orphan's missing parent) asks for the transaction with any
+            // witness, which may still be accepted as part of a package. This matters when this copy has no
+            // witness, so that its wtxid equals the txid.
+            m_txrequest.ForgetTxHashOfType(ptx->GetWitnessHash());
         } else if (state.GetResult() != TxValidationResult::TX_CONFLICT) {
             // TX_CONFLICT means the transaction is already known (in the mempool, in the mempool with a
             // different witness, or confirmed), not that it is invalid: don't add it to the reject
@@ -482,11 +487,15 @@ node::RejectedTxTodo TxDownloadManagerImpl::MempoolRejectedTx(const CTransaction
             // known transaction later leaves the mempool, a txid in the filter marks every orphan
             // spending it as having a rejected parent.
             RecentRejectsFilter().insert(ptx->GetWitnessHash().ToUint256());
+            // Once this hash is in the reject filter, AlreadyHaveTx() is true for every announcement of it,
+            // including a txid announcement if this copy has no witness (so that its wtxid equals the txid).
+            // Forget them all now, rather than leaving them to occupy m_txrequest until GetRequestsToSend()
+            // drops them.
+            m_txrequest.ForgetTxHash(ptx->GetWitnessHash().ToUint256());
+        } else {
+            // Forget only wtxid announcements, as for TX_RECONSIDERABLE.
+            m_txrequest.ForgetTxHashOfType(ptx->GetWitnessHash());
         }
-        // Forget only wtxid announcements: what was rejected is this wtxid, while a txid announcement (e.g. for
-        // an orphan's missing parent) asks for the transaction with any witness. This matters when this copy
-        // has no witness, so that its wtxid equals the txid.
-        m_txrequest.ForgetTxHashOfType(ptx->GetWitnessHash());
         // If the transaction failed for TX_INPUTS_NOT_STANDARD,
         // then we know that the witness was irrelevant to the policy
         // failure, since this check depends only on the txid

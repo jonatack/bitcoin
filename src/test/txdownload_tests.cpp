@@ -528,4 +528,62 @@ BOOST_FIXTURE_TEST_CASE(orphan_parent_request_survives_reject_from_other_peer, T
     }
 }
 
+// When another peer's copy of an orphan's missing parent is rejected, the pending txid announcement
+// for the parent (the orphan resolution request) must be forgotten eagerly if and only if the txid
+// itself is now in the reject filter, i.e. AlreadyHaveTx() would drop it anyway: when the rejected
+// copy has no witness (so that its wtxid equals the txid) and entered m_lazy_recent_rejects (not
+// TX_RECONSIDERABLE or TX_CONFLICT), or when it was rejected for TX_INPUTS_NOT_STANDARD (which
+// depends only on the txid). Otherwise the request must survive, as the transaction with another
+// witness may be acceptable.
+BOOST_FIXTURE_TEST_CASE(rejected_parent_forgets_txid_announcements_iff_txid_rejected, TestChain100Setup)
+{
+    CTxMemPool& pool = *Assert(m_node.mempool);
+    node::TxDownloadOptions DEFAULT_OPTS{.m_mempool = pool, .m_deterministic_txrequest = true};
+    constexpr NodeId honest{1}, other{2}, third{3};
+    TxValidationState state_orphan;
+    state_orphan.Invalid(TxValidationResult::TX_MISSING_INPUTS, "");
+
+    for (const auto result : {TxValidationResult::TX_CONSENSUS, TxValidationResult::TX_NOT_STANDARD,
+                              TxValidationResult::TX_INPUTS_NOT_STANDARD, TxValidationResult::TX_RECONSIDERABLE,
+                              TxValidationResult::TX_CONFLICT}) {
+        for (const auto segwit_parent : {false, true}) {
+            BOOST_TEST_MESSAGE("result=" << static_cast<int>(result) << " segwit_parent=" << segwit_parent);
+            node::TxDownloadManagerImpl txdownload_impl{DEFAULT_OPTS};
+            txdownload_impl.ConnectedPeer(honest, {/*m_preferred=*/true, /*m_relay_permissions=*/false, /*m_wtxid_relay=*/true});
+            txdownload_impl.ConnectedPeer(other, {/*m_preferred=*/false, /*m_relay_permissions=*/false, /*m_wtxid_relay=*/true});
+            txdownload_impl.ConnectedPeer(third, {/*m_preferred=*/false, /*m_relay_permissions=*/false, /*m_wtxid_relay=*/true});
+
+            const auto parent = CreatePlaceholderTx(segwit_parent);
+            const auto child = CreatePlaceholderTx(/*segwit=*/true);
+            BOOST_REQUIRE(child->vin[0].prevout.hash == parent->GetHash());
+            BOOST_REQUIRE_EQUAL(parent->HasWitness(), segwit_parent);
+
+            // Honest peer delivers the child; its missing parent is queued as a txid announcement.
+            BOOST_REQUIRE(txdownload_impl.ReceivedTx(honest, child).first);
+            txdownload_impl.MempoolRejectedTx(child, state_orphan, honest, /*first_time_failure=*/true);
+            BOOST_REQUIRE_EQUAL(txdownload_impl.m_txrequest.Count(honest), 1);
+
+            // Two other peers announce the parent by wtxid, and one delivers it and is rejected.
+            const auto now{GetTime<std::chrono::microseconds>()};
+            BOOST_REQUIRE(!txdownload_impl.AddTxAnnouncement(other, parent->GetWitnessHash(), now));
+            BOOST_REQUIRE(!txdownload_impl.AddTxAnnouncement(third, parent->GetWitnessHash(), now));
+            BOOST_REQUIRE_EQUAL(txdownload_impl.m_txrequest.Count(other), 1);
+            BOOST_REQUIRE_EQUAL(txdownload_impl.m_txrequest.Count(third), 1);
+            TxValidationState state_parent;
+            state_parent.Invalid(result, "");
+            BOOST_REQUIRE(txdownload_impl.ReceivedTx(other, parent).first);
+            txdownload_impl.MempoolRejectedTx(parent, state_parent, other, /*first_time_failure=*/true);
+
+            const bool txid_rejected{result == TxValidationResult::TX_INPUTS_NOT_STANDARD ||
+                                     (!segwit_parent && result != TxValidationResult::TX_RECONSIDERABLE &&
+                                      result != TxValidationResult::TX_CONFLICT)};
+            BOOST_CHECK_EQUAL(txdownload_impl.RecentRejectsFilter().contains(parent->GetHash().ToUint256()), txid_rejected);
+            BOOST_CHECK_EQUAL(txdownload_impl.m_txrequest.Count(honest), txid_rejected ? 0 : 1);
+            // All wtxid announcements for the rejected copy (both completed and candidate) are forgotten.
+            BOOST_CHECK_EQUAL(txdownload_impl.m_txrequest.Count(other), 0);
+            BOOST_CHECK_EQUAL(txdownload_impl.m_txrequest.Count(third), 0);
+        }
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
