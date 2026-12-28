@@ -62,7 +62,7 @@ struct MinerTestingSetup : public TestingSetup {
         std::vector<CTransactionRef> txFirst;
         int baseheight{0};
     };
-    MinedChain MineBlockInfoChain(Mining& mining);
+    MinedChain MineBlockInfoChain(Mining& mining) LOCKS_EXCLUDED(::cs_main);
     bool TestSequenceLocks(const CTransaction& tx, CTxMemPool& tx_mempool) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
     {
         CCoinsViewMemPool view_mempool{&m_node.chainman->ActiveChainstate().CoinsTip(), tx_mempool};
@@ -125,6 +125,10 @@ constexpr static struct {
 
 MinerTestingSetup::MinedChain MinerTestingSetup::MineBlockInfoChain(Mining& mining)
 {
+    const auto initial_tip{mining.getTip()};
+    BOOST_REQUIRE(initial_tip);
+    BOOST_REQUIRE_EQUAL(initial_tip->height, 0);
+
     const BlockCreateOptions options{
         .coinbase_output_script = COINBASE_OUTPUT_SCRIPT,
     };
@@ -231,11 +235,12 @@ static CMutableTransaction MakeTx(const COutPoint& prevout, CAmount value, const
 // Test ancestor feerate transaction selection.
 BOOST_AUTO_TEST_CASE(package_selection)
 {
-    const auto txFirst{MineBlockInfoChain(*MakeMining()).txFirst};
+    auto mining{MakeMining()};
+    BOOST_REQUIRE(mining);
+    const auto txFirst{MineBlockInfoChain(*mining).txFirst};
     LOCK(cs_main);
 
     CTxMemPool& tx_mempool{MakeMempool()};
-    auto mining{MakeMining()};
     BlockCreateOptions options{
         .coinbase_output_script = COINBASE_OUTPUT_SCRIPT,
     };
@@ -453,11 +458,10 @@ std::vector<CTransactionRef> CreateBigSigOpsCluster(const CTransactionRef& first
 
 BOOST_AUTO_TEST_CASE(sigops_adjusted_weight_chunk_limit)
 {
-    const auto txFirst{MineBlockInfoChain(*MakeMining()).txFirst};
-    LOCK(cs_main);
-
     auto mining{MakeMining()};
     BOOST_REQUIRE(mining);
+    const auto txFirst{MineBlockInfoChain(*mining).txFirst};
+    LOCK(cs_main);
 
     CTxMemPool& tx_mempool{MakeMempool()};
     LOCK(tx_mempool.cs);
@@ -481,7 +485,9 @@ BOOST_AUTO_TEST_CASE(sigops_adjusted_weight_chunk_limit)
 
 BOOST_AUTO_TEST_CASE(basic_mining)
 {
-    const auto [txFirst, baseheight]{MineBlockInfoChain(*MakeMining())};
+    auto mining{MakeMining()};
+    BOOST_REQUIRE(mining);
+    const auto [txFirst, baseheight]{MineBlockInfoChain(*mining)};
     LOCK(cs_main);
 
     FakeNodeClock clock{};
@@ -494,9 +500,6 @@ BOOST_AUTO_TEST_CASE(basic_mining)
     const CAmount LOWFEE = CENT;
     const CAmount HIGHFEE = COIN;
     const CAmount HIGHERFEE = 4 * COIN;
-
-    auto mining{MakeMining()};
-    BOOST_REQUIRE(mining);
 
     BlockCreateOptions options{
         .coinbase_output_script = COINBASE_OUTPUT_SCRIPT,
@@ -834,11 +837,10 @@ BOOST_AUTO_TEST_CASE(basic_mining)
 
 BOOST_AUTO_TEST_CASE(prioritised_mining)
 {
-    const auto txFirst{MineBlockInfoChain(*MakeMining()).txFirst};
-    LOCK(cs_main);
-
     auto mining{MakeMining()};
     BOOST_REQUIRE(mining);
+    const auto txFirst{MineBlockInfoChain(*mining).txFirst};
+    LOCK(cs_main);
 
     BlockCreateOptions options{
         .coinbase_output_script = COINBASE_OUTPUT_SCRIPT,
