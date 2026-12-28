@@ -492,10 +492,6 @@ BOOST_AUTO_TEST_CASE(basic_mining)
 
     FakeNodeClock clock{};
 
-    TestMemPoolEntryHelper entry;
-    entry.nFee = 11;
-    entry.nHeight = 11;
-
     const CAmount BLOCKSUBSIDY = 50 * COIN;
     const CAmount LOWFEE = CENT;
     const CAmount HIGHFEE = COIN;
@@ -519,7 +515,7 @@ BOOST_AUTO_TEST_CASE(basic_mining)
         for (auto& t : txs) {
             // If we don't set the number of sigops in the CTxMemPoolEntry,
             // template creation fails during sanity checks.
-            TryAddToMempool(tx_mempool, entry.Fee(LOWFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(t));
+            TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(LOWFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(t));
             legacy_sigops += GetLegacySigOpCount(*t);
             BOOST_CHECK(tx_mempool.GetIter(t->GetHash()).has_value());
         }
@@ -543,7 +539,7 @@ BOOST_AUTO_TEST_CASE(basic_mining)
 
         int64_t legacy_sigops = 0;
         for (auto& t : txs) {
-            TryAddToMempool(tx_mempool, entry.Fee(LOWFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).SigOpsCost(GetLegacySigOpCount(*t)*WITNESS_SCALE_FACTOR).FromTx(t));
+            TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(LOWFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).SigOpsCost(GetLegacySigOpCount(*t) * WITNESS_SCALE_FACTOR).FromTx(t));
             legacy_sigops += GetLegacySigOpCount(*t);
             BOOST_CHECK(tx_mempool.GetIter(t->GetHash()).has_value());
         }
@@ -577,11 +573,20 @@ BOOST_AUTO_TEST_CASE(basic_mining)
             tx.vout[0].nValue -= LOWFEE;
             const Txid hash{tx.GetHash()};
             bool spendsCoinbase = i == 0; // only first tx spends coinbase
-            TryAddToMempool(tx_mempool, entry.Fee(LOWFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(spendsCoinbase).FromTx(tx));
+            TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(LOWFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(spendsCoinbase).FromTx(tx));
             BOOST_CHECK(tx_mempool.GetIter(hash).has_value());
             tx.vin[0].prevout.hash = hash;
         }
-        BOOST_REQUIRE(mining->createNewBlock(options, /*cooldown=*/false));
+        const auto block_template{mining->createNewBlock(options, /*cooldown=*/false)};
+        BOOST_REQUIRE(block_template);
+        // Block is limited by weight (not sigops), so it includes the maximum
+        // prefix of the 63-tx chain that fits strictly below DEFAULT_BLOCK_MAX_WEIGHT.
+        const auto last_iter{tx_mempool.GetIter(tx.vin[0].prevout.hash)};
+        BOOST_REQUIRE(last_iter);
+        const int64_t tx_weight{(*last_iter)->GetTxWeight()};
+        BOOST_REQUIRE_GT(tx_weight, 0);
+        const size_t expected_txs{static_cast<size_t>((DEFAULT_BLOCK_MAX_WEIGHT - DEFAULT_BLOCK_RESERVED_WEIGHT - 1) / tx_weight)};
+        BOOST_CHECK_EQUAL(block_template->getBlock().vtx.size(), 1 + expected_txs);
     }
 
     {
@@ -596,7 +601,7 @@ BOOST_AUTO_TEST_CASE(basic_mining)
         tx.vout = {
             CTxOut{BLOCKSUBSIDY - LOWFEE, large_script},
         };
-        TryAddToMempool(tx_mempool, entry.Fee(LOWFEE).Time(Now<NodeSeconds>()).FromTx(tx));
+        TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(LOWFEE).Time(Now<NodeSeconds>()).FromTx(tx));
         BOOST_CHECK_EXCEPTION(mining->createNewBlock(options, /*cooldown=*/false), std::runtime_error, HasReason("bad-txns-inputs-missingorspent"));
     }
 
@@ -613,7 +618,7 @@ BOOST_AUTO_TEST_CASE(basic_mining)
             CTxOut{BLOCKSUBSIDY - HIGHFEE, large_script},
         };
         const Txid hash{tx.GetHash()};
-        TryAddToMempool(tx_mempool, entry.Fee(HIGHFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
+        TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(HIGHFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
         tx.vin = {
             CTxIn{COutPoint{hash, 0}, CScript{} << OP_1},
             CTxIn{COutPoint{txFirst[0]->GetHash(), 0}, CScript{} << OP_1},
@@ -621,7 +626,7 @@ BOOST_AUTO_TEST_CASE(basic_mining)
         tx.vout = {
             CTxOut{BLOCKSUBSIDY - HIGHFEE + BLOCKSUBSIDY - HIGHERFEE, large_script}, // First txn output + fresh coinbase - new txn fee
         };
-        TryAddToMempool(tx_mempool, entry.Fee(HIGHERFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
+        TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(HIGHERFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
         BOOST_REQUIRE(mining->createNewBlock(options, /*cooldown=*/false));
     }
 
@@ -638,7 +643,7 @@ BOOST_AUTO_TEST_CASE(basic_mining)
             CTxOut{0, large_script},
         };
         // give it a fee so it'll get mined
-        TryAddToMempool(tx_mempool, entry.Fee(LOWFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(false).FromTx(tx));
+        TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(LOWFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(false).FromTx(tx));
         // Should throw bad-cb-multiple
         BOOST_CHECK_EXCEPTION(mining->createNewBlock(options, /*cooldown=*/false), std::runtime_error, HasReason("bad-cb-multiple"));
     }
@@ -655,11 +660,11 @@ BOOST_AUTO_TEST_CASE(basic_mining)
         tx.vout = {
             CTxOut{BLOCKSUBSIDY - HIGHFEE, CScript{} << OP_1},
         };
-        TryAddToMempool(tx_mempool, entry.Fee(HIGHFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
+        TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(HIGHFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
         tx.vout = {
             CTxOut{BLOCKSUBSIDY - HIGHFEE, CScript{} << OP_2},
         };
-        TryAddToMempool(tx_mempool, entry.Fee(HIGHFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
+        TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(HIGHFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
         BOOST_CHECK_EXCEPTION(mining->createNewBlock(options, /*cooldown=*/false), std::runtime_error, HasReason("bad-txns-inputs-missingorspent"));
     }
 
@@ -704,14 +709,14 @@ BOOST_AUTO_TEST_CASE(basic_mining)
             CTxOut{BLOCKSUBSIDY - LOWFEE, GetScriptForDestination(ScriptHash(script))},
         };
         const Txid hash{tx.GetHash()};
-        TryAddToMempool(tx_mempool, entry.Fee(LOWFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
+        TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(LOWFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
         tx.vin = {
             CTxIn{COutPoint{hash, 0}, CScript{} << std::vector<unsigned char>(script.begin(), script.end())},
         };
         tx.vout = {
             CTxOut{BLOCKSUBSIDY - 2 * LOWFEE, GetScriptForDestination(ScriptHash(script))},
         };
-        TryAddToMempool(tx_mempool, entry.Fee(LOWFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(false).FromTx(tx));
+        TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(LOWFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(false).FromTx(tx));
         BOOST_CHECK_EXCEPTION(mining->createNewBlock(options, /*cooldown=*/false), std::runtime_error, HasReason("block-script-verify-flag-failed"));
 
         // Delete the dummy blocks again.
@@ -749,7 +754,7 @@ BOOST_AUTO_TEST_CASE(basic_mining)
     prevheights.resize(1);
     CMutableTransaction tx{make_locked_tx(COutPoint{txFirst[0]->GetHash(), 0}, m_node.chainman->ActiveChain().Tip()->nHeight + 1, /*lock_time=*/0)}; // txFirst[0] is the 2nd block
     prevheights[0] = baseheight + 1;
-    TryAddToMempool(tx_mempool, entry.Fee(HIGHFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
+    TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(HIGHFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
     BOOST_CHECK(CheckFinalTxAtTip(*Assert(m_node.chainman->ActiveChain().Tip()), CTransaction{tx})); // Locktime passes
     BOOST_CHECK(!TestSequenceLocks(CTransaction{tx}, tx_mempool)); // Sequence locks fail
 
@@ -761,7 +766,7 @@ BOOST_AUTO_TEST_CASE(basic_mining)
     // relative time locked
     tx = make_locked_tx(COutPoint{txFirst[1]->GetHash(), 0}, CTxIn::SEQUENCE_LOCKTIME_TYPE_FLAG | (((m_node.chainman->ActiveChain().Tip()->GetMedianTimePast()+1-m_node.chainman->ActiveChain()[1]->GetMedianTimePast()) >> CTxIn::SEQUENCE_LOCKTIME_GRANULARITY) + 1), /*lock_time=*/0); // txFirst[1] is the 3rd block
     prevheights[0] = baseheight + 2;
-    TryAddToMempool(tx_mempool, entry.Time(Now<NodeSeconds>()).FromTx(tx));
+    TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(HIGHFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
     BOOST_CHECK(CheckFinalTxAtTip(*Assert(m_node.chainman->ActiveChain().Tip()), CTransaction{tx})); // Locktime passes
     BOOST_CHECK(!TestSequenceLocks(CTransaction{tx}, tx_mempool)); // Sequence locks fail
 
@@ -781,7 +786,7 @@ BOOST_AUTO_TEST_CASE(basic_mining)
     // absolute height locked
     tx = make_locked_tx(COutPoint{txFirst[2]->GetHash(), 0}, CTxIn::MAX_SEQUENCE_NONFINAL, /*lock_time=*/m_node.chainman->ActiveChain().Tip()->nHeight + 1);
     prevheights[0] = baseheight + 3;
-    TryAddToMempool(tx_mempool, entry.Time(Now<NodeSeconds>()).FromTx(tx));
+    TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(HIGHFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
     BOOST_CHECK(!CheckFinalTxAtTip(*Assert(m_node.chainman->ActiveChain().Tip()), CTransaction{tx})); // Locktime fails
     BOOST_CHECK(TestSequenceLocks(CTransaction{tx}, tx_mempool)); // Sequence locks pass
     BOOST_CHECK(IsFinalTx(CTransaction(tx), m_node.chainman->ActiveChain().Tip()->nHeight + 2, m_node.chainman->ActiveChain().Tip()->GetMedianTimePast())); // Locktime passes on 2nd block
@@ -795,7 +800,7 @@ BOOST_AUTO_TEST_CASE(basic_mining)
     prevheights.resize(1);
     prevheights[0] = baseheight + 4;
     const Txid hash{tx.GetHash()};
-    TryAddToMempool(tx_mempool, entry.Time(Now<NodeSeconds>()).FromTx(tx));
+    TryAddToMempool(tx_mempool, TestMemPoolEntryHelper{}.Fee(HIGHFEE).Time(Now<NodeSeconds>()).SpendsCoinbase(true).FromTx(tx));
     BOOST_CHECK(!CheckFinalTxAtTip(*Assert(m_node.chainman->ActiveChain().Tip()), CTransaction{tx})); // Locktime fails
     BOOST_CHECK(TestSequenceLocks(CTransaction{tx}, tx_mempool)); // Sequence locks pass
     BOOST_CHECK(IsFinalTx(CTransaction(tx), m_node.chainman->ActiveChain().Tip()->nHeight + 2, m_node.chainman->ActiveChain().Tip()->GetMedianTimePast() + 1)); // Locktime passes 1 second later
