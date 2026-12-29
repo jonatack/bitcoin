@@ -44,6 +44,7 @@ from test_framework.psbt import (
     PSBT_IN_TAP_BIP32_DERIVATION,
     PSBT_IN_TAP_INTERNAL_KEY,
     PSBT_IN_TAP_LEAF_SCRIPT,
+    PSBT_IN_TAP_SCRIPT_SIG,
     PSBT_IN_WITNESS_UTXO,
     PSBT_IN_FINAL_SCRIPTWITNESS,
     PSBT_OUT_MUSIG2_PARTICIPANT_PUBKEYS,
@@ -160,7 +161,9 @@ class PSBTTest(BitcoinTestFramework):
         utxos = wonline.listunspent(addresses=[offline_addr])
         raw = wonline.createrawtransaction([{"txid":utxos[0]["txid"], "vout":utxos[0]["vout"]}],[{online_addr:0.9999}])
         psbt = wonline.walletprocesspsbt(online_node.converttopsbt(raw))["psbt"]
-        assert "non_witness_utxo" not in mining_node.decodepsbt(psbt)["inputs"][0]
+        decoded_input = mining_node.decodepsbt(psbt)["inputs"][0]
+        assert "witness_utxo" in decoded_input
+        assert "non_witness_utxo" not in decoded_input
 
         # add non-witness UTXO manually
         psbt_new = PSBT.from_base64(psbt)
@@ -170,7 +173,9 @@ class PSBTTest(BitcoinTestFramework):
 
         # Have the offline node sign the PSBT (which will remove the non-witness UTXO)
         signed_psbt = offline_node.walletprocesspsbt(psbt_new.to_base64())
-        assert "non_witness_utxo" not in mining_node.decodepsbt(signed_psbt["psbt"])["inputs"][0]
+        decoded_signed_input = mining_node.decodepsbt(signed_psbt["psbt"])["inputs"][0]
+        assert "witness_utxo" in decoded_signed_input
+        assert "non_witness_utxo" not in decoded_signed_input
 
         # Make sure we can mine the resulting transaction
         txid = mining_node.sendrawtransaction(signed_psbt["hex"])
@@ -353,6 +358,78 @@ class PSBTTest(BitcoinTestFramework):
             }).to_base64()
             assert_equal(node.analyzepsbt(psbt)["inputs"][0]["is_final"], False)
             assert_equal(node.finalizepsbt(psbt)["complete"], False)
+
+    def test_joinpsbts_clears_signatures(self):
+        self.log.info("Test that joinpsbts clears Taproot and MuSig2 signatures and MuSig2 pubnonces")
+        node = self.nodes[0]
+
+        # Joining a PSBT with an unfinalized Taproot key-path signature must drop the stale
+        # signature while preserving non-signature metadata so the joined PSBT can be re-signed.
+        addr1 = node.getnewaddress("", "bech32m")
+        addr2 = node.getnewaddress("", "bech32m")
+        utxo1, utxo2 = self.create_outpoints(node, outputs=[{addr1: 1}, {addr2: 1}])
+        psbt1 = node.createpsbt([utxo1], [{node.getnewaddress("", "bech32m"): Decimal("0.9999")}], psbt_version=0)
+        psbt2 = node.createpsbt([utxo2], [{node.getnewaddress("", "bech32m"): Decimal("0.9999")}], psbt_version=0)
+        psbt2_signed = node.walletprocesspsbt(psbt=psbt2, finalize=False)["psbt"]
+        psbt2_decoded = node.decodepsbt(psbt2_signed)["inputs"][0]
+        assert "taproot_key_path_sig" in psbt2_decoded
+        assert "taproot_internal_key" in psbt2_decoded
+        assert "final_scriptwitness" not in psbt2_decoded
+
+        joined = node.joinpsbts([psbt1, psbt2_signed])
+        joined_inputs = node.decodepsbt(joined)["inputs"]
+        assert_equal(len(joined_inputs), 2)
+        for joined_input in joined_inputs:
+            assert "taproot_key_path_sig" not in joined_input
+        internal_keys = [inp["taproot_internal_key"] for inp in joined_inputs if "taproot_internal_key" in inp]
+        assert_equal(internal_keys, [psbt2_decoded["taproot_internal_key"]])
+
+        resigned = node.walletprocesspsbt(joined)
+        assert_equal(resigned["complete"], True)
+        assert_equal(node.testmempoolaccept([resigned["hex"]])[0]["allowed"], True)
+
+        # Taproot script-path signatures, MuSig2 pubnonces, and MuSig2 partial signatures must
+        # also be dropped by joinpsbts while MuSig2 participant pubkeys are preserved.
+        _, part_pubkey1 = generate_keypair()
+        _, part_pubkey2 = generate_keypair()
+        _, agg_pubkey = generate_keypair()
+        xonly_pubkey = part_pubkey1[1:]
+        leaf_hash = randbytes(32)
+        musig_keydata = part_pubkey1 + agg_pubkey + leaf_hash
+
+        tx1 = CTransaction()
+        tx1.vin = [CTxIn(outpoint=COutPoint(hash=int("aa" * 32, 16), n=0), scriptSig=b"")]
+        tx1.vout = [CTxOut(nValue=0, scriptPubKey=b"")]
+        tx2 = CTransaction()
+        tx2.vin = [CTxIn(outpoint=COutPoint(hash=int("bb" * 32, 16), n=0), scriptSig=b"")]
+        tx2.vout = [CTxOut(nValue=0, scriptPubKey=b"")]
+
+        psbt_a = PSBT(g=PSBTMap({PSBT_GLOBAL_UNSIGNED_TX: tx1.serialize()}), i=[PSBTMap()], o=[PSBTMap()])
+        psbt_b = PSBT(
+            g=PSBTMap({PSBT_GLOBAL_UNSIGNED_TX: tx2.serialize()}),
+            i=[PSBTMap({
+                bytes([PSBT_IN_TAP_SCRIPT_SIG]) + xonly_pubkey + leaf_hash: randbytes(64),
+                bytes([PSBT_IN_MUSIG2_PARTICIPANT_PUBKEYS]) + agg_pubkey: [part_pubkey1, part_pubkey2],
+                bytes([PSBT_IN_MUSIG2_PUB_NONCE]) + musig_keydata: randbytes(66),
+                bytes([PSBT_IN_MUSIG2_PARTIAL_SIG]) + musig_keydata: randbytes(32),
+            })],
+            o=[PSBTMap()],
+        )
+        psbt_b_decoded = node.decodepsbt(psbt_b.to_base64())["inputs"][0]
+        assert "taproot_script_path_sigs" in psbt_b_decoded
+        assert "musig2_participant_pubkeys" in psbt_b_decoded
+        assert "musig2_pubnonces" in psbt_b_decoded
+        assert "musig2_partial_sigs" in psbt_b_decoded
+
+        joined_musig = node.joinpsbts([psbt_a.to_base64(), psbt_b.to_base64()])
+        joined_musig_inputs = node.decodepsbt(joined_musig)["inputs"]
+        assert_equal(len(joined_musig_inputs), 2)
+        for joined_input in joined_musig_inputs:
+            assert "taproot_script_path_sigs" not in joined_input
+            assert "musig2_pubnonces" not in joined_input
+            assert "musig2_partial_sigs" not in joined_input
+        participants = [inp["musig2_participant_pubkeys"] for inp in joined_musig_inputs if "musig2_participant_pubkeys" in inp]
+        assert_equal(participants, [psbt_b_decoded["musig2_participant_pubkeys"]])
 
     def test_combinepsbt_preserves_proprietary_fields(self):
         self.log.info("Test that combining PSBTs preserves proprietary fields")
@@ -1692,8 +1769,9 @@ class PSBTTest(BitcoinTestFramework):
         assert_greater_than(len(parsed_psbt.o[vout].map[PSBT_OUT_TAP_TREE]), 0)
         assert "taproot_tree" in self.nodes[0].decodepsbt(psbt)["outputs"][vout]
         parsed_psbt.make_blank()
-        comb_psbt = self.nodes[0].combinepsbt([psbt, parsed_psbt.to_base64()])
-        assert_equal(comb_psbt, psbt)
+        blank_psbt = parsed_psbt.to_base64()
+        for psbts in ([psbt, blank_psbt], [blank_psbt, psbt]):
+            assert_equal(self.nodes[0].combinepsbt(psbts), psbt)
 
         self.log.info("Test that walletprocesspsbt both updates and signs a non-updated psbt containing Taproot inputs")
         addr = self.nodes[0].getnewaddress("", "bech32m")
@@ -1713,8 +1791,9 @@ class PSBTTest(BitcoinTestFramework):
         assert "taproot_internal_key" in decoded_output
         assert "taproot_tree" not in decoded_output
         parsed_psbt.make_blank()
-        comb_psbt = self.nodes[0].combinepsbt([signed_psbt, parsed_psbt.to_base64()])
-        assert_equal(comb_psbt, signed_psbt)
+        blank_psbt = parsed_psbt.to_base64()
+        for psbts in ([signed_psbt, blank_psbt], [blank_psbt, signed_psbt]):
+            assert_equal(self.nodes[0].combinepsbt(psbts), signed_psbt)
 
         self.log.info("Test walletprocesspsbt raises if an invalid sighashtype is passed")
         assert_raises_rpc_error(-8, "'all' is not a valid sighash parameter.", self.nodes[0].walletprocesspsbt, psbt=psbt, sighashtype="all")
@@ -1852,6 +1931,7 @@ class PSBTTest(BitcoinTestFramework):
         self.test_psbt_version()
         self.test_psbt_with_invalid_signature()
         self.test_musig2_untrusted_derivation()
+        self.test_joinpsbts_clears_signatures()
 
 if __name__ == '__main__':
     PSBTTest(__file__).main()

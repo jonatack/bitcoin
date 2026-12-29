@@ -89,7 +89,7 @@ class WalletMuSigTest(BitcoinTestFramework):
             for r in res:
                 assert_equal(r["success"], True)
 
-    def setup_musig_scenario(self, pat):
+    def setup_musig_scenario(self, pat, psbt_version=2):
         wallets, keys = self.create_wallets_and_keys_from_pattern(pat)
         self.construct_and_import_musig_descriptor_in_wallets(pat, wallets, keys, only_one_musig_wallet=False)
 
@@ -108,6 +108,7 @@ class WalletMuSigTest(BitcoinTestFramework):
             inputs=[utxo],
             change_type="bech32m",
             change_position=1,
+            psbt_version=psbt_version,
         )["psbt"]
 
         return wallets, psbt
@@ -193,6 +194,43 @@ class WalletMuSigTest(BitcoinTestFramework):
         dec = self.nodes[0].decodepsbt(comb_nonce_psbt)
         assert "musig2_pubnonces" in dec["inputs"][0]
         assert "musig2_partial_sigs" not in dec["inputs"][0]
+
+    def test_joinpsbts(self, comment, pattern):
+        self.log.info(f"Testing {comment}")
+        node = self.nodes[0]
+        wallets, psbt = self.setup_musig_scenario(pattern.replace("$H", H_POINT), psbt_version=0)
+
+        # All participants provide pubnonces and one of them a partial signature
+        nonce_psbt = node.combinepsbt([w.walletprocesspsbt(psbt=psbt)["psbt"] for w in wallets])
+        psig_psbt = wallets[0].walletprocesspsbt(psbt=nonce_psbt)["psbt"]
+        dec_input = node.decodepsbt(psig_psbt)["inputs"][0]
+        stale_pubnonces = {pn["pubnonce"] for pn in dec_input["musig2_pubnonces"]}
+        assert_equal(len(stale_pubnonces), len(wallets))
+        assert_equal(len(dec_input["musig2_partial_sigs"]), 1)
+
+        # Joining changes the transaction being signed, so joinpsbts must drop the MuSig2
+        # pubnonces and partial signatures while preserving the participant pubkeys
+        other_psbt = self.def_wallet.walletcreatefundedpsbt(outputs=[{self.def_wallet.getnewaddress(): 1}], psbt_version=0)["psbt"]
+        joined = node.joinpsbts([psig_psbt, other_psbt])
+        joined_inputs = node.decodepsbt(joined)["inputs"]
+        for joined_input in joined_inputs:
+            assert "musig2_pubnonces" not in joined_input
+            assert "musig2_partial_sigs" not in joined_input
+        participants = [inp["musig2_participant_pubkeys"] for inp in joined_inputs if "musig2_participant_pubkeys" in inp]
+        assert_equal(participants, [dec_input["musig2_participant_pubkeys"]])
+
+        # The joined PSBT can be signed in a new MuSig2 session with fresh pubnonces
+        nonce_psbt = node.combinepsbt([w.walletprocesspsbt(psbt=joined)["psbt"] for w in wallets])
+        musig_input = next(inp for inp in node.decodepsbt(nonce_psbt)["inputs"] if "musig2_pubnonces" in inp)
+        fresh_pubnonces = {pn["pubnonce"] for pn in musig_input["musig2_pubnonces"]}
+        assert_equal(len(fresh_pubnonces), len(wallets))
+        assert fresh_pubnonces.isdisjoint(stale_pubnonces)
+
+        psig_psbt = node.combinepsbt([w.walletprocesspsbt(psbt=nonce_psbt)["psbt"] for w in wallets])
+        signed_psbt = self.def_wallet.walletprocesspsbt(psbt=psig_psbt, finalize=False)["psbt"]
+        finalized = node.finalizepsbt(signed_psbt)
+        assert_equal(finalized["complete"], True)
+        assert_equal(node.testmempoolaccept([finalized["hex"]])[0]["allowed"], True)
 
     def test_success_case(self, comment, pattern, sighash_type=None, scriptpath=False, nosign_wallets=None, only_one_musig_wallet=False):
         self.log.info(f"Testing {comment}")
@@ -366,6 +404,9 @@ class WalletMuSigTest(BitcoinTestFramework):
         self.test_failure_case_1("missing participant nonce", "tr(musig($0/<0;1>/*,$1/<1;2>/*,$2/<2;3>/*))")
         self.test_failure_case_2("insufficient partial signatures", "rawtr(musig($0/<0;1>/*,$1/<1;2>/*,$2/<2;3>/*))")
         self.test_failure_case_3("finalize without partial sigs", "rawtr(musig($0/<0;1>/*,$1/<1;2>/*))")
+
+        self.test_joinpsbts("joinpsbts with tr(musig(keys/*)) key path", "tr(musig($0/<0;1>/*,$1/<1;2>/*,$2/<2;3>/*))")
+        self.test_joinpsbts("joinpsbts with tr(H,pk(musig/*)) script path", "tr($H,pk(musig($0,$1,$2)/<0;1>/*))")
 
 if __name__ == '__main__':
     WalletMuSigTest(__file__).main()

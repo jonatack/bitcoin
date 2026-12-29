@@ -175,11 +175,18 @@ bool PartiallySignedTransaction::AddInput(const PSBTInput& psbtin)
     }
 
     if (GetVersion() < 2) {
-        // This is a v0 psbt, so do the v0 AddInput
+        // This is a v0 psbt, so do the v0 AddInput. Adding an input changes the
+        // unsigned transaction and invalidates all sighashes, so drop all signatures
+        // and MuSig2 pubnonces. Stale pubnonces are not covered by HasSignatures(),
+        // but would block a fresh MuSig2 signing session and risk nonce reuse.
         inputs.push_back(psbtin);
         inputs.back().partial_sigs.clear();
         inputs.back().final_script_sig.clear();
         inputs.back().final_script_witness = {};
+        inputs.back().m_tap_key_sig.clear();
+        inputs.back().m_tap_script_sigs.clear();
+        inputs.back().m_musig2_pubnonces.clear();
+        inputs.back().m_musig2_partial_sigs.clear();
         return true;
     }
 
