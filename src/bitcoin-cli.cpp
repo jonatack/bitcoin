@@ -13,6 +13,7 @@
 #include <common/url.h>
 #include <compat/compat.h>
 #include <compat/stdin.h>
+#include <consensus/amount.h>
 #include <interfaces/init.h>
 #include <interfaces/ipc.h>
 #include <interfaces/rpc.h>
@@ -27,6 +28,7 @@
 #include <util/chaintype.h>
 #include <util/check.h>
 #include <util/exception.h>
+#include <util/overflow.h>
 #include <util/sock.h>
 #include <util/strencodings.h>
 #include <util/string.h>
@@ -1498,20 +1500,44 @@ static void ParseGetInfoResult(UniValue& result)
         result_string += strprintf("%sBalance:%s %s\n\n", CYAN, RESET, result["balance"].getValStr());
     }
 
-    if (!result["balances"].isNull()) {
+    if (const UniValue& balances{result["balances"]}; !balances.isNull()) {
         result_string += strprintf("%sBalances%s\n", CYAN, RESET);
 
+        static constexpr std::string_view TOTAL_LABEL{"Total"};
         size_t max_balance_length{10};
+        size_t max_name_length{TOTAL_LABEL.size()};
+        CAmount total_balance{0};
+        // Only display a total when two or more wallet balances are listed.
+        bool has_total{balances.size() > 1};
 
-        for (const std::string& wallet : result["balances"].getKeys()) {
-            max_balance_length = std::max(result["balances"][wallet].getValStr().length(), max_balance_length);
+        const std::vector<std::string>& wallet_names{balances.getKeys()};
+        const std::vector<UniValue>& wallet_balances{balances.getValues()};
+        for (size_t i = 0; i < wallet_names.size(); ++i) {
+            const std::string& balance_str{wallet_balances[i].getValStr()};
+            max_balance_length = std::max(balance_str.length(), max_balance_length);
+            max_name_length = std::max(wallet_names[i].length(), max_name_length);
+            if (has_total) {
+                CAmount amount{0};
+                if (wallet_balances[i].isNum() && ParseFixedPoint(balance_str, /*decimals=*/8, &amount) && amount >= 0 && !AdditionOverflow(total_balance, amount)) {
+                    total_balance += amount;
+                } else {
+                    has_total = false;
+                }
+            }
         }
 
-        for (const std::string& wallet : result["balances"].getKeys()) {
+        const std::string total_balance_str{has_total ? strprintf("%d.%08d", total_balance / COIN, total_balance % COIN) : ""};
+        max_balance_length = std::max(total_balance_str.length(), max_balance_length);
+
+        for (size_t i = 0; i < wallet_names.size(); ++i) {
             result_string += strprintf("%*s %s\n",
                                        max_balance_length,
-                                       result["balances"][wallet].getValStr(),
-                                       wallet.empty() ? "\"\"" : wallet);
+                                       wallet_balances[i].getValStr(),
+                                       wallet_names[i].empty() ? "\"\"" : wallet_names[i]);
+        }
+        if (has_total) {
+            result_string += std::string(max_balance_length + 1 + max_name_length, '-') + '\n';
+            result_string += strprintf("%*s %s\n", max_balance_length, total_balance_str, TOTAL_LABEL);
         }
         result_string += '\n';
     }
