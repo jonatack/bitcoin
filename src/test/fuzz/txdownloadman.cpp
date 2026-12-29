@@ -5,10 +5,12 @@
 #include <node/txdownloadman.h>
 
 #include <consensus/validation.h>
+#include <kernel/mempool_removal_reason.h>
 #include <node/context.h>
 #include <node/mempool_args.h>
 #include <node/miner.h>
 #include <node/txdownloadman_impl.h>
+#include <sync.h>
 #include <test/fuzz/FuzzedDataProvider.h>
 #include <test/fuzz/fuzz.h>
 #include <test/fuzz/util.h>
@@ -25,6 +27,8 @@
 #include <util/time.h>
 #include <validation.h>
 #include <validationinterface.h>
+
+#include <set>
 
 namespace {
 
@@ -139,6 +143,24 @@ void initialize()
     for (const auto& outpoint : COINS) {
         TRANSACTIONS.emplace_back(MakeTransactionSpending({outpoint}, /*num_outputs=*/1, /*add_witness=*/true));
     }
+    // 3 versions of a parent (same txid: without witness and with two distinct witnesses) and a child.
+    // Uses num_outputs=2 so tx_parent_2 does not duplicate the 1-output loose tx above for this outpoint.
+    {
+        auto tx_parent_1{MakeTransactionSpending({COINS[outpoints_index]}, /*num_outputs=*/2, /*add_witness=*/false)};
+        auto tx_parent_2{MakeTransactionSpending({COINS[outpoints_index]}, /*num_outputs=*/2, /*add_witness=*/true)};
+        CMutableTransaction parent_3_mtx{*tx_parent_2};
+        parent_3_mtx.vin[0].scriptWitness = CScriptWitness{{{2}}};
+        auto tx_parent_3{MakeTransactionRef(parent_3_mtx)};
+        Assert(tx_parent_1->GetHash() == tx_parent_2->GetHash());
+        Assert(tx_parent_1->GetHash() == tx_parent_3->GetHash());
+        Assert(tx_parent_2->GetWitnessHash() != tx_parent_3->GetWitnessHash());
+        TRANSACTIONS.emplace_back(tx_parent_1);
+        TRANSACTIONS.emplace_back(tx_parent_2);
+        TRANSACTIONS.emplace_back(tx_parent_3);
+        TRANSACTIONS.emplace_back(MakeTransactionSpending({COutPoint{tx_parent_1->GetHash(), 0}},
+                                                            /*num_outputs=*/1, /*add_witness=*/true));
+        outpoints_index += 1;
+    }
 
     // Create random-looking time jumps
     int i = 0;
@@ -155,7 +177,7 @@ void initialize()
     }
 }
 
-void CheckPackageToValidate(const node::PackageToValidate& package_to_validate, NodeId peer)
+void CheckPackageToValidate(const node::PackageToValidate& package_to_validate, NodeId peer, const CTxMemPool& pool)
 {
     Assert(package_to_validate.m_senders.size() == 2);
     Assert(package_to_validate.m_senders.front() == peer);
@@ -165,6 +187,34 @@ void CheckPackageToValidate(const node::PackageToValidate& package_to_validate, 
     const auto& package = package_to_validate.m_txns;
     Assert(IsChildWithParents(package));
     Assert(package.size() == 2);
+
+    // No version (with any witness) of either transaction is in the mempool.
+    for (const auto& tx : package) Assert(!pool.exists(tx->GetHash()));
+}
+
+/** Add tx to the mempool without validating it, unless it is already there by txid, has
+ * duplicate inputs, conflicts with a mempool tx, or already has a child in the mempool. */
+void MaybeAddToMempool(CTxMemPool& pool, const CTransactionRef& tx)
+{
+    LOCK2(::cs_main, pool.cs);
+    if (pool.exists(tx->GetHash())) return;
+    std::set<COutPoint> prevouts;
+    for (const auto& txin : tx->vin) {
+        if (!prevouts.insert(txin.prevout).second || pool.GetConflictTx(txin.prevout)) return;
+    }
+    if (pool.size() > 0) {
+        for (uint32_t i = 0; i < tx->vout.size(); ++i) {
+            if (pool.GetConflictTx(COutPoint{tx->GetHash(), i})) return;
+        }
+    }
+    TryAddToMempool(pool, TestMemPoolEntryHelper{}.FromTx(tx));
+}
+
+/** Remove tx (by txid) and its descendants from the mempool, as if evicted. */
+void RemoveFromMempool(CTxMemPool& pool, const CTransactionRef& tx)
+{
+    LOCK(pool.cs);
+    pool.removeRecursive(*tx, MemPoolRemovalReason::SIZELIMIT);
 }
 
 FUZZ_TARGET(txdownloadman, .init = initialize)
@@ -225,6 +275,7 @@ FUZZ_TARGET(txdownloadman, .init = initialize)
 
                 node::RejectedTxTodo todo = txdownloadman.MempoolRejectedTx(rand_tx, state, rand_peer, first_time_failure);
                 Assert(first_time_failure || !todo.m_should_add_extra_compact_tx);
+                if (todo.m_package_to_validate.has_value()) CheckPackageToValidate(*todo.m_package_to_validate, rand_peer, pool);
             },
             [&] {
                 auto gtxid = fuzzed_data_provider.ConsumeBool() ?
@@ -244,7 +295,7 @@ FUZZ_TARGET(txdownloadman, .init = initialize)
                 // - Validate the tx, no package.
                 // The only combination that doesn't make sense is validate both tx and package.
                 Assert(!(should_validate && maybe_package.has_value()));
-                if (maybe_package.has_value()) CheckPackageToValidate(*maybe_package, rand_peer);
+                if (maybe_package.has_value()) CheckPackageToValidate(*maybe_package, rand_peer, pool);
             },
             [&] {
                 txdownloadman.ReceivedNotFound(rand_peer, {rand_tx->GetWitnessHash()});
@@ -260,6 +311,12 @@ FUZZ_TARGET(txdownloadman, .init = initialize)
                     // returned true.
                     Assert(expect_work);
                 }
+            },
+            [&] {
+                MaybeAddToMempool(pool, rand_tx);
+            },
+            [&] {
+                RemoveFromMempool(pool, rand_tx);
             });
         // Jump forwards or backwards
         auto time_skip = fuzzed_data_provider.PickValueInArray(TIME_SKIPS);
@@ -362,6 +419,7 @@ FUZZ_TARGET(txdownloadman_impl, .init = initialize)
                 node::RejectedTxTodo todo = txdownload_impl.MempoolRejectedTx(rand_tx, state, rand_peer, first_time_failure);
                 Assert(first_time_failure || !todo.m_should_add_extra_compact_tx);
                 if (!reject_contains_wtxid) Assert(todo.m_unique_parents.size() <= rand_tx->vin.size());
+                if (todo.m_package_to_validate.has_value()) CheckPackageToValidate(*todo.m_package_to_validate, rand_peer, pool);
             },
             [&] {
                 auto gtxid = fuzzed_data_provider.ConsumeBool() ?
@@ -389,12 +447,12 @@ FUZZ_TARGET(txdownloadman_impl, .init = initialize)
                     Assert(!txdownload_impl.AlreadyHaveTx(rand_tx->GetWitnessHash(), /*include_reconsiderable=*/true));
                 }
                 if (maybe_package.has_value()) {
-                    CheckPackageToValidate(*maybe_package, rand_peer);
+                    CheckPackageToValidate(*maybe_package, rand_peer, pool);
 
                     const auto& package = maybe_package->m_txns;
-                    // Parent is in m_lazy_recent_rejects_reconsiderable and child is in m_orphanage
+                    // Parent is in m_lazy_recent_rejects_reconsiderable and child is in m_orphanage for this peer
                     Assert(txdownload_impl.RecentRejectsReconsiderableFilter().contains(rand_tx->GetWitnessHash().ToUint256()));
-                    Assert(txdownload_impl.m_orphanage->HaveTx(maybe_package->m_txns.back()->GetWitnessHash()));
+                    Assert(txdownload_impl.m_orphanage->HaveTxFromPeer(maybe_package->m_txns.back()->GetWitnessHash(), rand_peer));
                     // Package has not been rejected
                     Assert(!txdownload_impl.RecentRejectsReconsiderableFilter().contains(GetPackageHash(package)));
                     // Neither is in m_lazy_recent_rejects
@@ -423,6 +481,12 @@ FUZZ_TARGET(txdownloadman_impl, .init = initialize)
                     state_missing_inputs.Invalid(TxValidationResult::TX_MISSING_INPUTS, "");
                     txdownload_impl.MempoolRejectedTx(ptx, state_missing_inputs, rand_peer, fuzzed_data_provider.ConsumeBool());
                 }
+            },
+            [&] {
+                MaybeAddToMempool(pool, rand_tx);
+            },
+            [&] {
+                RemoveFromMempool(pool, rand_tx);
             });
 
         auto time_skip = fuzzed_data_provider.PickValueInArray(TIME_SKIPS);

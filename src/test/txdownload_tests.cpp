@@ -18,7 +18,9 @@
 #include <test/util/random.h>
 #include <test/util/script.h>
 #include <test/util/setup_common.h>
+#include <test/util/txmempool.h>
 #include <txmempool.h>
+#include <util/translation.h>
 #include <validation.h>
 
 #include <array>
@@ -392,9 +394,321 @@ BOOST_FIXTURE_TEST_CASE(known_mempool_parent_replay_does_not_poison_after_evicti
                         "child rejected because the evicted parent's txid was poisoned by a stripped replay");
 }
 
-// A parent rejected for its feerate is delivered again while another witness version of it is in the
-// mempool, and is evaluated as a 1p1c package with a child from the orphanage. Its wtxid must not enter
-// the reject filter: once the other version leaves the mempool, the honest parent is needed again.
+// As known_parent_in_package_does_not_poison_after_eviction, but the other witness version of the parent
+// leaves the mempool in the LimitMempoolSize() call at the end of a package evaluation of the replayed
+// parent itself (here by expiry; eviction for size has the same effect). That evaluation's
+// DIFFERENT_WITNESS result for the parent would then turn into a TX_MEMPOOL_POLICY "mempool full"
+// failure, and the replayed parent's wtxid (or the parent's txid, when replayed without a witness) would
+// enter the reject filter.
+BOOST_FIXTURE_TEST_CASE(known_parent_in_package_does_not_poison_on_final_trim, TestChain100Setup)
+{
+    const CScript drop_true{CScript() << OP_DROP << OP_TRUE};
+    const CScript p2wsh_drop_true{GetScriptForDestination(WitnessV0ScriptHash(drop_true))};
+    const std::vector<unsigned char> drop_true_bytes{drop_true.begin(), drop_true.end()};
+
+    // Create one confirmed funding transaction with two outputs: one for the alternate-witness case,
+    // one for the witness-stripped case.
+    const auto funding_mtx = CreateValidMempoolTransaction({m_coinbase_txns[0]}, {{m_coinbase_txns[0]->GetHash(), 0}},
+                                                           /*input_height=*/1, {coinbaseKey},
+                                                           {{24 * COIN, p2wsh_drop_true}, {24 * COIN, p2wsh_drop_true}},
+                                                           /*submit=*/false);
+    CreateAndProcessBlock({funding_mtx}, CScript() << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG);
+
+    for (const bool replay_stripped : {false, true}) {
+        BOOST_TEST_MESSAGE("replay_stripped=" << replay_stripped);
+        const uint32_t funding_vout{replay_stripped ? 1U : 0U};
+
+        auto make_parent = [&](size_t dummy_size, CAmount fee) {
+            CMutableTransaction mtx;
+            mtx.vin.emplace_back(funding_mtx.GetHash(), funding_vout);
+            mtx.vin[0].scriptWitness = CScriptWitness{{std::vector<unsigned char>(dummy_size, 1), drop_true_bytes}};
+            mtx.vout.emplace_back(24 * COIN - fee, p2wsh_drop_true);
+            return MakeTransactionRef(mtx);
+        };
+        auto make_child = [&](const Txid& parent_txid, CAmount parent_fee, CAmount child_fee) {
+            CMutableTransaction mtx;
+            mtx.vin.emplace_back(parent_txid, 0);
+            mtx.vin[0].scriptWitness = CScriptWitness{{{}, drop_true_bytes}};
+            mtx.vout.emplace_back(24 * COIN - parent_fee - child_fee, p2wsh_drop_true);
+            return MakeTransactionRef(mtx);
+        };
+
+        const CFeeRate min_relay_feerate{m_node.mempool->m_opts.min_relay_feerate};
+        const CAmount parent_fee{replay_stripped ? 0 : min_relay_feerate.GetFee(GetVirtualTransactionSize(*make_parent(0, 0)))};
+        // The honest parent is below min_relay_feerate on its own in both cases:
+        // - when replay_stripped=false, the honest parent has a larger dummy witness than parent_other;
+        // - when replay_stripped=true, the honest parent pays 0 fee (entered via CPFP) and the attacker
+        //   replays a witness-stripped copy (whose wtxid equals the parent's txid).
+        const auto parent{make_parent(replay_stripped ? 0 : MAX_STANDARD_P2WSH_STACK_ITEM_SIZE, parent_fee)};
+        BOOST_REQUIRE(min_relay_feerate.GetFee(GetVirtualTransactionSize(*parent)) > parent_fee);
+
+        CTransactionRef parent_replayed;
+        CTransactionRef parent_in_mempool;
+        if (replay_stripped) {
+            CMutableTransaction stripped_mtx{*parent};
+            stripped_mtx.vin[0].scriptWitness = CScriptWitness{};
+            parent_replayed = MakeTransactionRef(stripped_mtx);
+            parent_in_mempool = parent;
+            BOOST_REQUIRE(!parent_replayed->HasWitness());
+            BOOST_REQUIRE(parent_replayed->GetWitnessHash().ToUint256() == parent->GetHash().ToUint256());
+        } else {
+            parent_replayed = parent;
+            parent_in_mempool = make_parent(0, parent_fee);
+        }
+        BOOST_REQUIRE(parent_replayed->GetHash() == parent_in_mempool->GetHash());
+        BOOST_REQUIRE(parent_replayed->GetWitnessHash() != parent_in_mempool->GetWitnessHash());
+
+        const auto cpfp_child{make_child(parent->GetHash(), parent_fee, 10000)};
+        const auto honest_child{make_child(parent->GetHash(), parent_fee, 15000)};
+        CMutableTransaction fake_child_mtx{*honest_child};
+        fake_child_mtx.vin.emplace_back(Txid::FromUint256(uint256::ONE), 0);
+        fake_child_mtx.vin[1].scriptWitness = CScriptWitness{{{}, drop_true_bytes}};
+        const auto fake_child{MakeTransactionRef(fake_child_mtx)};
+
+        ConnmanTestMsg connman{0x1337, 0x1337, *m_node.addrman, *m_node.netgroupman, Params()};
+        auto peerman{PeerManager::make(connman, *m_node.addrman, /*banman=*/nullptr, *m_node.chainman, *m_node.mempool, *m_node.warnings,
+                                       PeerManager::Options{.deterministic_rng = true})};
+        CConnman::Options connman_options;
+        connman_options.m_msgproc = peerman.get();
+        connman.Init(connman_options);
+        // Tear down test nodes and detach peerman before peerman is destroyed, even if a BOOST_REQUIRE fails.
+        struct Teardown {
+            ConnmanTestMsg& connman;
+            PeerManager& peerman;
+            ~Teardown()
+            {
+                for (const CNode* peer : connman.TestNodes()) peerman.FinalizeNode(*peer);
+                connman.ClearTestNodes();
+                connman.SetMsgProc(nullptr);
+            }
+        } teardown{connman, *peerman};
+
+        LOCK(NetEventsInterface::g_msgproc_mutex);
+        constexpr ServiceFlags services{NODE_NETWORK | NODE_WITNESS};
+        std::vector<CNode*> peers;
+        for (NodeId id : {0, 1}) {
+            in_addr address{};
+            address.s_addr = htonl(0x0a000001U + static_cast<uint32_t>(id));
+            peers.push_back(new CNode{id, /*sock=*/nullptr, CAddress{CService{address, 8333}, NODE_NETWORK},
+                                      /*nKeyedNetGroupIn=*/static_cast<uint64_t>(id), /*nLocalHostNonceIn=*/0, CAddress{},
+                                      /*addrNameIn=*/"", ConnectionType::INBOUND, /*inbound_onion=*/false, /*network_key=*/static_cast<uint64_t>(id + 1)});
+            connman.AddTestNode(*peers.back());
+            connman.Handshake(*peers.back(), /*successfully_connected=*/true, services, services, PROTOCOL_VERSION, /*relay_txs=*/true);
+        }
+        CNode& attacker{*peers[0]};
+        CNode& honest{*peers[1]};
+        auto deliver = [&](CNode& peer, const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+            connman.FlushSendBuffer(peer);
+            BOOST_REQUIRE(connman.ReceiveMsgFrom(peer, NetMsg::Make(NetMsgType::TX, TX_WITH_WITNESS(*tx))));
+            peer.fPauseSend = false;
+            while (connman.ProcessMessagesOnce(peer)) {}
+        };
+        auto orphaned = [&](const CTransactionRef& tx) {
+            return std::ranges::any_of(peerman->GetOrphanTransactions(), [&](const auto& o) { return o.tx->GetWitnessHash() == tx->GetWitnessHash(); });
+        };
+
+        deliver(attacker, parent_replayed);
+        BOOST_REQUIRE(!m_node.mempool->exists(parent->GetHash()));
+        deliver(attacker, fake_child);
+        BOOST_REQUIRE(orphaned(fake_child));
+        if (replay_stripped) {
+            deliver(honest, cpfp_child);
+            BOOST_REQUIRE(orphaned(cpfp_child));
+            deliver(honest, parent_in_mempool);
+        } else {
+            deliver(attacker, parent_in_mempool);
+        }
+        BOOST_REQUIRE(m_node.mempool->exists(parent->GetHash()));
+
+        // The mempool version reaches its expiry time, so the next LimitMempoolSize() call removes it.
+        m_clock += m_node.mempool->m_opts.expiry + std::chrono::seconds{1};
+        // The replayed parent with the fake child: a package evaluation would remove the mempool version
+        // at its end and turn DIFFERENT_WITNESS into TX_MEMPOOL_POLICY ("mempool full").
+        deliver(attacker, parent_replayed);
+        BOOST_REQUIRE(orphaned(fake_child));
+        // No package evaluation ran, so LimitMempoolSize() did not expire parent_in_mempool.
+        BOOST_CHECK(m_node.mempool->exists(parent->GetHash()));
+        // In any case, the mempool version leaves the mempool, without a tip change.
+        WITH_LOCK(m_node.mempool->cs, m_node.mempool->removeRecursive(*parent_in_mempool, MemPoolRemovalReason::EXPIRY));
+        BOOST_REQUIRE(!m_node.mempool->exists(parent->GetHash()));
+
+        deliver(honest, honest_child);
+        BOOST_CHECK_MESSAGE(orphaned(honest_child),
+                            "honest child rejected: the replayed parent's wtxid (parent txid) entered the reject filter");
+        deliver(honest, parent);
+        BOOST_CHECK_MESSAGE(m_node.mempool->exists(honest_child->GetHash()),
+                            "honest 1p1c package rejected: the replayed parent's wtxid entered the reject filter");
+
+        // Clean up the mempool before the next iteration.
+        WITH_LOCK(m_node.mempool->cs, m_node.mempool->removeRecursive(*parent, MemPoolRemovalReason::SIZELIMIT));
+    }
+}
+
+// No 1p1c package is formed with a parent from the reconsiderable reject filter while another version of
+// it (with a different witness, or without one) is in the mempool: there is nothing to CPFP, and this
+// version of the parent was never validated.
+BOOST_FIXTURE_TEST_CASE(no_1p1c_package_with_parent_in_mempool, TestChain100Setup)
+{
+    constexpr NodeId peer{0};
+    TxValidationState state_orphan, state_reconsiderable;
+    state_orphan.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
+    state_reconsiderable.Invalid(TxValidationResult::TX_RECONSIDERABLE, "min relay fee not met");
+
+    for (const bool replay_stripped : {false, true}) {
+        BOOST_TEST_MESSAGE("replay_stripped=" << replay_stripped);
+        bilingual_str error;
+        CTxMemPool pool{MemPoolOptionsForTest(m_node), error};
+        BOOST_REQUIRE(error.empty());
+        node::TxDownloadManagerImpl txdownload_impl{node::TxDownloadOptions{.m_mempool = pool, .m_deterministic_txrequest = true}};
+        txdownload_impl.ConnectedPeer(peer, {/*m_preferred=*/true, /*m_relay_permissions=*/false, /*m_wtxid_relay=*/true});
+
+        // The version that will be in the mempool has a witness. The replayed one has another witness,
+        // or none (then its wtxid is the txid).
+        const auto parent_in_mempool = CreatePlaceholderTx(/*segwit=*/true);
+        CMutableTransaction replay_mtx{*parent_in_mempool};
+        replay_mtx.vin[0].scriptWitness = replay_stripped ? CScriptWitness{} : CScriptWitness{{{2}}};
+        const auto parent = MakeTransactionRef(replay_mtx);
+        BOOST_REQUIRE(parent->GetHash() == parent_in_mempool->GetHash());
+        BOOST_REQUIRE(parent->GetWitnessHash() != parent_in_mempool->GetWitnessHash());
+        const auto child = CreatePlaceholderTx(/*segwit=*/true);
+        BOOST_REQUIRE(child->vin[0].prevout.hash == parent->GetHash());
+        // A second child (older in the orphanage than child) that will also enter the mempool, to
+        // verify that already-in-mempool orphans are still cleaned up when the parent is in the mempool.
+        CMutableTransaction child_in_mempool_mtx{*child};
+        child_in_mempool_mtx.vout[0].nValue -= 1;
+        const auto child_in_mempool = MakeTransactionRef(child_in_mempool_mtx);
+        BOOST_REQUIRE(child_in_mempool->GetHash() != child->GetHash());
+
+        // The replayed version is rejected for its feerate, and both children are stored as orphans
+        // (child_in_mempool first, so child is visited first when iterating newest-to-oldest).
+        BOOST_REQUIRE(txdownload_impl.ReceivedTx(peer, parent).first);
+        BOOST_REQUIRE(!txdownload_impl.MempoolRejectedTx(parent, state_reconsiderable, peer, /*first_time_failure=*/true).m_package_to_validate);
+        BOOST_REQUIRE(txdownload_impl.ReceivedTx(peer, child_in_mempool).first);
+        txdownload_impl.MempoolRejectedTx(child_in_mempool, state_orphan, peer, /*first_time_failure=*/true);
+        BOOST_REQUIRE(txdownload_impl.ReceivedTx(peer, child).first);
+        txdownload_impl.MempoolRejectedTx(child, state_orphan, peer, /*first_time_failure=*/true);
+        BOOST_REQUIRE(txdownload_impl.m_orphanage->HaveTxFromPeer(child_in_mempool->GetWitnessHash(), peer));
+        BOOST_REQUIRE(txdownload_impl.m_orphanage->HaveTxFromPeer(child->GetWitnessHash(), peer));
+
+        // While no version of the parent is in the mempool, the replayed parent and the child form a
+        // package.
+        BOOST_CHECK(txdownload_impl.ReceivedTx(peer, parent).second.has_value());
+
+        // Once another version of the parent (and child_in_mempool) are in the mempool, neither
+        // ReceivedTx() nor MempoolRejectedTx() forms a package; child_in_mempool is erased from the
+        // orphanage while child stays.
+        TryAddToMempool(pool, TestMemPoolEntryHelper{}.FromTx(parent_in_mempool));
+        TryAddToMempool(pool, TestMemPoolEntryHelper{}.FromTx(child_in_mempool));
+        BOOST_REQUIRE(pool.exists(parent->GetHash()));
+        BOOST_REQUIRE(pool.exists(child_in_mempool->GetHash()));
+        const auto [should_validate, package] = txdownload_impl.ReceivedTx(peer, parent);
+        BOOST_CHECK(!should_validate);
+        BOOST_CHECK(!package.has_value());
+        BOOST_CHECK(!txdownload_impl.m_orphanage->HaveTxFromPeer(child_in_mempool->GetWitnessHash(), peer));
+        BOOST_CHECK(txdownload_impl.m_orphanage->HaveTxFromPeer(child->GetWitnessHash(), peer));
+        BOOST_CHECK(!txdownload_impl.MempoolRejectedTx(parent, state_reconsiderable, peer, /*first_time_failure=*/true).m_package_to_validate.has_value());
+        BOOST_CHECK(txdownload_impl.m_orphanage->HaveTxFromPeer(child->GetWitnessHash(), peer));
+
+        // Once the other version leaves the mempool, the replayed parent and the child form a package
+        // again (neither was erased or cached as a failed package).
+        WITH_LOCK(pool.cs, pool.removeRecursive(*parent_in_mempool, MemPoolRemovalReason::SIZELIMIT));
+        BOOST_REQUIRE(!pool.exists(parent->GetHash()));
+        BOOST_CHECK(txdownload_impl.ReceivedTx(peer, parent).second.has_value());
+    }
+}
+
+// Erasing an already-in-mempool child inside Find1P1CPackage() invokes LimitOrphans(), which can
+// evict an older candidate from the peer's snapshot when another peer's last orphan is removed.
+// Evicted candidates must be skipped, while surviving ones remain eligible.
+BOOST_FIXTURE_TEST_CASE(find_1p1c_package_skips_child_evicted_by_mid_loop_erase, TestChain100Setup)
+{
+    constexpr NodeId peer0{0};
+    constexpr NodeId peer1{1};
+    constexpr NodeId peer2{2};
+    TxValidationState state_orphan, state_reconsiderable;
+    state_orphan.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
+    state_reconsiderable.Invalid(TxValidationResult::TX_RECONSIDERABLE, "min relay fee not met");
+
+    auto make_filler_orphan = [](uint32_t vout_idx) {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(Txid::FromUint256(uint256::ONE), vout_idx);
+        mtx.vout.emplace_back(0, CScript() << OP_RETURN << std::vector<unsigned char>(24'000, 0xaa));
+        return MakeTransactionRef(mtx);
+    };
+
+    for (const int mode : {0, 1, 2}) {
+        // mode 0: child_old evicted completely (!HaveTx) -> no package.
+        // mode 1: child_old evicted for peer0 while peer2 still holds it (HaveTx && !HaveTxFromPeer) -> no package.
+        // mode 2: child_old not evicted (HaveTxFromPeer) -> child_new erased and {parent, child_old} returned.
+        BOOST_TEST_MESSAGE("mode=" << mode);
+        bilingual_str error;
+        CTxMemPool pool{MemPoolOptionsForTest(m_node), error};
+        BOOST_REQUIRE(error.empty());
+        node::TxDownloadManagerImpl txdownload_impl{node::TxDownloadOptions{.m_mempool = pool, .m_deterministic_txrequest = true}};
+        for (NodeId p : {peer0, peer1, peer2}) {
+            txdownload_impl.ConnectedPeer(p, {/*m_preferred=*/true, /*m_relay_permissions=*/false, /*m_wtxid_relay=*/true});
+        }
+
+        const auto parent{CreatePlaceholderTx(/*segwit=*/true)};
+        const auto child_old{CreatePlaceholderTx(/*segwit=*/true)};
+        BOOST_REQUIRE(child_old->vin[0].prevout.hash == parent->GetHash());
+        CMutableTransaction child_new_mtx{*child_old};
+        child_new_mtx.vout[0].nValue -= 1;
+        const auto child_new{MakeTransactionRef(child_new_mtx)};
+        BOOST_REQUIRE(child_new->GetHash() != child_old->GetHash());
+
+        // Record parent in the reconsiderable reject filter.
+        BOOST_REQUIRE(!txdownload_impl.MempoolRejectedTx(parent, state_reconsiderable, peer1, /*first_time_failure=*/false).m_package_to_validate);
+
+        // peer0 orphans child_old first (oldest), then peer0 and peer1 both orphan child_new (newest).
+        txdownload_impl.MempoolRejectedTx(child_old, state_orphan, peer0, /*first_time_failure=*/true);
+        if (mode == 1) {
+            txdownload_impl.MempoolRejectedTx(child_old, state_orphan, peer2, /*first_time_failure=*/true);
+        }
+        txdownload_impl.MempoolRejectedTx(child_new, state_orphan, peer0, /*first_time_failure=*/true);
+        txdownload_impl.MempoolRejectedTx(child_new, state_orphan, peer1, /*first_time_failure=*/true);
+
+        if (mode != 2) {
+            // Fill peer0's orphanage usage above what remains allowed once peer1's sole orphan (child_new)
+            // is erased, while staying within the current MaxGlobalUsage().
+            const auto post_erase_limit{txdownload_impl.m_orphanage->MaxGlobalUsage() - txdownload_impl.m_orphanage->ReservedPeerUsage()};
+            const auto child_new_weight{GetTransactionWeight(*child_new)};
+            uint32_t filler_idx{0};
+            while (txdownload_impl.m_orphanage->TotalOrphanUsage() <= post_erase_limit + child_new_weight) {
+                txdownload_impl.MempoolRejectedTx(make_filler_orphan(filler_idx++), state_orphan, peer0, /*first_time_failure=*/true);
+            }
+            BOOST_REQUIRE_LE(txdownload_impl.m_orphanage->TotalOrphanUsage(), txdownload_impl.m_orphanage->MaxGlobalUsage());
+        }
+        BOOST_REQUIRE(txdownload_impl.m_orphanage->HaveTxFromPeer(child_old->GetWitnessHash(), peer0));
+        BOOST_REQUIRE(txdownload_impl.m_orphanage->HaveTxFromPeer(child_new->GetWitnessHash(), peer0));
+        BOOST_REQUIRE(txdownload_impl.m_orphanage->HaveTxFromPeer(child_new->GetWitnessHash(), peer1));
+
+        // Put child_new in the mempool (leaving parent and child_old out).
+        TryAddToMempool(pool, TestMemPoolEntryHelper{}.FromTx(child_new));
+        BOOST_REQUIRE(pool.exists(child_new->GetHash()));
+
+        const auto [should_validate, package] = txdownload_impl.ReceivedTx(peer0, parent);
+        BOOST_CHECK(!should_validate);
+        BOOST_CHECK(!txdownload_impl.m_orphanage->HaveTx(child_new->GetWitnessHash()));
+        if (mode == 0) {
+            BOOST_CHECK(!txdownload_impl.m_orphanage->HaveTx(child_old->GetWitnessHash()));
+            BOOST_CHECK(!package.has_value());
+        } else if (mode == 1) {
+            BOOST_CHECK(txdownload_impl.m_orphanage->HaveTx(child_old->GetWitnessHash()));
+            BOOST_CHECK(!txdownload_impl.m_orphanage->HaveTxFromPeer(child_old->GetWitnessHash(), peer0));
+            BOOST_CHECK(txdownload_impl.m_orphanage->HaveTxFromPeer(child_old->GetWitnessHash(), peer2));
+            BOOST_CHECK(!package.has_value());
+        } else {
+            BOOST_CHECK(txdownload_impl.m_orphanage->HaveTxFromPeer(child_old->GetWitnessHash(), peer0));
+            BOOST_REQUIRE(package.has_value());
+            BOOST_CHECK_EQUAL(package->m_txns.back()->GetWitnessHash(), child_old->GetWitnessHash());
+        }
+    }
+}
+
+// A parent rejected for its feerate is delivered again, while another witness version of it is in the
+// mempool and a child of it is in the orphanage. Its wtxid must not enter the reject filter: once the
+// other version leaves the mempool, the honest parent is needed again.
 BOOST_FIXTURE_TEST_CASE(known_parent_in_package_does_not_poison_after_eviction, TestChain100Setup)
 {
     const CScript drop_true{CScript() << OP_DROP << OP_TRUE};
@@ -468,7 +782,7 @@ BOOST_FIXTURE_TEST_CASE(known_parent_in_package_does_not_poison_after_eviction, 
     BOOST_REQUIRE(orphaned(fake_child));
     deliver(attacker, parent_other);
     BOOST_REQUIRE(m_node.mempool->exists(parent->GetHash()));
-    // Evaluated with the fake child: the parent's result is DIFFERENT_WITNESS.
+    // Not evaluated as a package with the fake child, as another version of the parent is in the mempool.
     deliver(attacker, parent);
     BOOST_REQUIRE(orphaned(fake_child));
     // The other version leaves the mempool (evicted or replaced), without a tip change.
