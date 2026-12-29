@@ -309,6 +309,9 @@ std::optional<PackageToValidate> TxDownloadManagerImpl::Find1P1CPackage(const CT
     // of an orphan, this does not exclude parent + orphan pairs that we happened to request from
     // different peers.
     const auto cpfp_candidates_same_peer{m_orphanage->GetChildrenFromSamePeer(ptx, nodeid)};
+    if (cpfp_candidates_same_peer.empty()) return std::nullopt;
+
+    const bool parent_in_mempool{m_mempool.exists(ptx->GetHash())};
 
     // These children should be sorted from newest to oldest. In the (probably uncommon) case
     // of children that replace each other, this helps us accept the highest feerate (probably the
@@ -321,6 +324,13 @@ std::optional<PackageToValidate> TxDownloadManagerImpl::Find1P1CPackage(const CT
             m_orphanage->EraseTx(child->GetWitnessHash());
             continue;
         }
+        // A version of the parent (with any witness, or without one) is already in the mempool,
+        // so there is nothing to CPFP. Don't evaluate this unvalidated version as part of a
+        // package: if LimitMempoolSize() at the end of AcceptPackage() removed the version in the
+        // mempool, this one would fail as "mempool full" and its wtxid (the txid, if it has no
+        // witness) would enter the reject filter. A child spending the parent is reconsidered via
+        // the orphanage work set when the parent is accepted from a peer.
+        if (parent_in_mempool) continue;
         Package maybe_cpfp_package{ptx, child};
         if (!RecentRejectsReconsiderableFilter().contains(GetPackageHash(maybe_cpfp_package)) &&
             !RecentRejectsFilter().contains(child->GetHash().ToUint256())) {

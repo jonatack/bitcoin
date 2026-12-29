@@ -3459,8 +3459,10 @@ void PeerManagerImpl::ProcessPackageResult(const node::PackageToValidate& packag
                 }
                 case MempoolAcceptResult::ResultType::DIFFERENT_WITNESS:
                 {
-                    // Another version of this tx is in the mempool: like TX_CONFLICT, the tx is known,
-                    // not invalid, so its wtxid must not enter the reject filter.
+                    // Find1P1CPackage() doesn't form a package with a parent whose txid is in the
+                    // mempool, and skips children that are. Such a tx would be known, not invalid
+                    // (like TX_CONFLICT), so its wtxid must not enter the reject filter.
+                    Assume(false);
                     break;
                 }
                 case MempoolAcceptResult::ResultType::INVALID:
@@ -3485,8 +3487,8 @@ void PeerManagerImpl::ProcessPackageResult(const node::PackageToValidate& packag
                 }
                 case MempoolAcceptResult::ResultType::MEMPOOL_ENTRY:
                 {
-                    // AlreadyHaveTx() catches a parent that is already in the mempool, and
-                    // Find1P1CPackage() skips children that are.
+                    // AlreadyHaveTx() and Find1P1CPackage() catch a parent that is already in the
+                    // mempool, and Find1P1CPackage() skips children that are.
                     Assume(false);
                     break;
                 }

@@ -181,7 +181,9 @@ public:
 
     /** Look for a child of this transaction in the orphanage to form a 1-parent-1-child package,
      * skipping any combinations that have already been tried. Return the resulting package along with
-     * the senders of its respective transactions, or std::nullopt if no package is found. */
+     * the senders of its respective transactions, or std::nullopt if no package is found. Orphans
+     * whose txid is already in the mempool are erased from the orphanage, and no package is formed
+     * if a version of the parent (with any witness) is already in the mempool. */
     std::optional<PackageToValidate> Find1P1CPackage(const CTransactionRef& ptx, NodeId nodeid);
 
     void MempoolAcceptedTx(const CTransactionRef& tx);
