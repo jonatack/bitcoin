@@ -43,28 +43,37 @@ WALLET_NOT_SPECIFIED = (
 )
 
 
+ANSI_ESCAPE = re.compile(r'(\x9B|\x1B\[)[0-?]*[ -\/]*[@-~]')
+
+
 def cli_get_info_string_to_dict(cli_get_info_string):
     """Helper method to convert human-readable -getinfo into a dictionary"""
     cli_get_info = {}
     lines = cli_get_info_string.splitlines()
     line_idx = 0
-    ansi_escape = re.compile(r'(\x9B|\x1B\[)[0-?]*[ -\/]*[@-~]')
     while line_idx < len(lines):
         # Remove ansi colour code
-        line = ansi_escape.sub('', lines[line_idx])
+        line = ANSI_ESCAPE.sub('', lines[line_idx])
         if "Balances" in line:
-            # When "Balances" appears in a line, all of the following lines contain "balance: wallet"
-            # until an empty line or the hyphen separator line preceding the total balance
+            # When "Balances" appears in a line, all of the following lines contain
+            # "<balance> <wallet>" until a hyphen rule (followed by "<total> Total"
+            # and an empty line) or an empty line.
             cli_get_info["Balances"] = {}
-            while line_idx < len(lines) and lines[line_idx + 1] != '' and set(lines[line_idx + 1]) != {'-'}:
+            while line_idx + 1 < len(lines) and lines[line_idx + 1] != '' and set(lines[line_idx + 1]) != {'-'}:
                 line_idx += 1
-                balance, wallet = lines[line_idx].strip().split(" ")
+                balance, wallet = lines[line_idx].strip().split(" ", 1)
                 # Remove right justification padding
                 wallet = wallet.strip()
                 if wallet == '""':
                     # Set default wallet("") to empty string
                     wallet = ''
                 cli_get_info["Balances"][wallet] = balance.strip()
+            if line_idx + 2 < len(lines) and set(lines[line_idx + 1]) == {'-'}:
+                total_line = ANSI_ESCAPE.sub('', lines[line_idx + 2]).strip()
+                if total_line.endswith(" Total"):
+                    total_balance, _ = total_line.rsplit(" ", 1)
+                    cli_get_info["Total"] = total_balance
+                    line_idx += 2
         elif ": " in line:
             key, value = line.split(": ")
             if key == 'Wallet' and value == '""':
@@ -76,6 +85,42 @@ def cli_get_info_string_to_dict(cli_get_info_string):
             cli_get_info[key.strip()] = value.strip()
         line_idx += 1
     return cli_get_info
+
+
+def assert_getinfo_balances(cli_get_info_string, expected_balances):
+    """Assert multi-wallet Balances section, separator rule, Total line, alignment, and trailing blank line."""
+    cli_get_info = cli_get_info_string_to_dict(cli_get_info_string)
+    assert 'Balance' not in cli_get_info
+    assert 'Balances' in cli_get_info_string
+    assert_equal(set(cli_get_info['Balances'].keys()), set(expected_balances.keys()))
+    for k, v in expected_balances.items():
+        assert_equal(Decimal(cli_get_info['Balances'][k]), v)
+
+    expected_total = sum(expected_balances.values(), Decimal(0))
+    expected_total_str = f"{expected_total:.8f}"
+    assert_equal(cli_get_info['Total'], expected_total_str)
+    assert_equal(Decimal(cli_get_info['Total']), expected_total)
+
+    raw_lines = cli_get_info_string.splitlines()
+    plain_lines = [ANSI_ESCAPE.sub('', line) for line in raw_lines]
+    balances_idx = plain_lines.index('Balances')
+    wallet_lines = raw_lines[balances_idx + 1:balances_idx + 1 + len(expected_balances)]
+    after_wallets_idx = balances_idx + 1 + len(expected_balances)
+
+    width = max(10, len(expected_total_str), *(len(f"{v:.8f}") for v in expected_balances.values()))
+    expected_wallet_lines = {
+        f"{v:>{width}.8f} {k}" if k else f'{v:>{width}.8f} ""'
+        for k, v in expected_balances.items()
+    }
+    assert_equal(set(wallet_lines), expected_wallet_lines)
+
+    # Hyphen rule spanning the widest displayed line above Total, uncolored Total line,
+    # empty line below Total, then Warnings.
+    max_name_len = max(len("Total"), *(len(k) for k in expected_balances))
+    assert_equal(raw_lines[after_wallets_idx], '-' * (width + 1 + max_name_len))
+    assert_equal(raw_lines[after_wallets_idx + 1], f"{expected_total_str:>{width}} Total")
+    assert_equal(raw_lines[after_wallets_idx + 2], '')
+    assert plain_lines[after_wallets_idx + 3].startswith('Warnings: ')
 
 
 class TestBitcoinCli(BitcoinTestFramework):
@@ -285,6 +330,7 @@ class TestBitcoinCli(BitcoinTestFramework):
             self.restart_node(0, extra_args=["-addresstype=bech32", "-changetype=bech32"])
             assert_equal(Decimal(cli_get_info['Balance']), BALANCE)
             assert 'Balances' not in cli_get_info_string
+            assert 'Total' not in cli_get_info_string
             wallet_info = self.nodes[0].getwalletinfo()
             assert_equal(int(cli_get_info['Keypool size']), wallet_info['keypoolsize'])
             assert_equal(int(cli_get_info['Unlocked until']), wallet_info['unlocked_until'])
@@ -313,6 +359,7 @@ class TestBitcoinCli(BitcoinTestFramework):
                 cli_get_info_string = self.nodes[0].cli('-getinfo', f'-rpcwallet={wallets[i]}').send_cli()
                 cli_get_info = cli_get_info_string_to_dict(cli_get_info_string)
                 assert 'Balances' not in cli_get_info_string
+                assert 'Total' not in cli_get_info_string
                 assert_equal(cli_get_info["Wallet"], wallets[i])
                 assert_equal(Decimal(cli_get_info['Balance']), amounts[i])
 
@@ -320,26 +367,20 @@ class TestBitcoinCli(BitcoinTestFramework):
             cli_get_info_string = self.nodes[0].cli('-getinfo', '-rpcwallet=does-not-exist').send_cli()
             assert 'Balance' not in cli_get_info_string
             assert 'Balances' not in cli_get_info_string
+            assert 'Total' not in cli_get_info_string
 
-            self.log.info("Test -getinfo with multiple wallets returns all loaded wallet names and balances")
+            self.log.info("Test -getinfo with multiple wallets returns all loaded wallet names, balances, and total")
             assert_equal(set(self.nodes[0].listwallets()), set(wallets))
             cli_get_info_string = self.nodes[0].cli('-getinfo').send_cli()
-            cli_get_info = cli_get_info_string_to_dict(cli_get_info_string)
-            assert 'Balance' not in cli_get_info
-            assert_equal(set(cli_get_info['Balances'].keys()), set(wallets))
-            for k, v in zip(wallets, amounts):
-                assert_equal(Decimal(cli_get_info['Balances'][k]), v)
+            assert_getinfo_balances(cli_get_info_string, dict(zip(wallets, amounts)))
+            # Verify layout and uncolored Total line with ANSI colors enabled as well.
+            assert_getinfo_balances(self.nodes[0].cli('-getinfo', '-color=always').send_cli(), dict(zip(wallets, amounts)))
 
             # Unload the default wallet and re-verify.
             self.nodes[0].unloadwallet(wallets[0])
             assert wallets[0] not in self.nodes[0].listwallets()
             cli_get_info_string = self.nodes[0].cli('-getinfo').send_cli()
-            cli_get_info = cli_get_info_string_to_dict(cli_get_info_string)
-            assert 'Balance' not in cli_get_info
-            assert 'Balances' in cli_get_info_string
-            assert_equal(set(cli_get_info['Balances'].keys()), set(wallets[1:]))
-            for k, v in zip(wallets[1:], amounts[1:]):
-                assert_equal(Decimal(cli_get_info['Balances'][k]), v)
+            assert_getinfo_balances(cli_get_info_string, dict(zip(wallets[1:], amounts[1:])))
 
             self.log.info("Test -getinfo after unloading all wallets except a non-default one returns its balance")
             self.nodes[0].unloadwallet(wallets[2])
@@ -347,6 +388,7 @@ class TestBitcoinCli(BitcoinTestFramework):
             cli_get_info_string = self.nodes[0].cli('-getinfo').send_cli()
             cli_get_info = cli_get_info_string_to_dict(cli_get_info_string)
             assert 'Balances' not in cli_get_info_string
+            assert 'Total' not in cli_get_info_string
             assert_equal(cli_get_info['Wallet'], wallets[1])
             assert_equal(Decimal(cli_get_info['Balance']), amounts[1])
 
@@ -358,6 +400,7 @@ class TestBitcoinCli(BitcoinTestFramework):
             cli_get_info_string = self.nodes[0].cli('-getinfo', rpcwallet2).send_cli()
             cli_get_info = cli_get_info_string_to_dict(cli_get_info_string)
             assert 'Balances' not in cli_get_info_string
+            assert 'Total' not in cli_get_info_string
             assert_equal(cli_get_info['Wallet'], wallets[1])
             assert_equal(Decimal(cli_get_info['Balance']), amounts[1])
 
@@ -366,6 +409,7 @@ class TestBitcoinCli(BitcoinTestFramework):
             cli_get_info_keys = cli_get_info_string_to_dict(cli_get_info_string)
             assert 'Balance' not in cli_get_info_keys
             assert 'Balances' not in cli_get_info_string
+            assert 'Total' not in cli_get_info_string
 
             # Test bitcoin-cli -generate.
             n1 = 3
@@ -445,9 +489,39 @@ class TestBitcoinCli(BitcoinTestFramework):
             assert_raises_rpc_error(-19, WALLET_NOT_SPECIFIED, self.nodes[0].cli('-generate', 'foo').echo)
             assert_raises_rpc_error(-19, WALLET_NOT_SPECIFIED, self.nodes[0].cli('-generate', 0).echo)
             assert_raises_rpc_error(-19, WALLET_NOT_SPECIFIED, self.nodes[0].cli('-generate', 1, 2, 3).echo)
+
+            self.log.info("Test -getinfo with multiple zero-balance wallets and with no wallets loaded")
+            self.nodes[0].unloadwallet(wallets[1])
+            self.nodes[0].unloadwallet(wallets[2])
+            cli_get_info_string = self.nodes[0].cli('-getinfo').send_cli()
+            assert 'Balance' not in cli_get_info_string
+            assert 'Balances' not in cli_get_info_string
+            assert 'Total' not in cli_get_info_string
+
+            self.nodes[0].createwallet(wallet_name='a')
+            self.nodes[0].createwallet(wallet_name='b')
+            assert_getinfo_balances(
+                self.nodes[0].cli('-getinfo').send_cli(),
+                {'a': Decimal(0), 'b': Decimal(0)},
+            )
+
+            self.log.info("Test -getinfo Total right-alignment when total is wider than each wallet balance and wallet is named 'Total'")
+            self.nodes[0].unloadwallet('b')
+            self.nodes[0].createwallet(wallet_name='Total')
+            self.nodes[0].loadwallet(wallets[2])
+            w_a = self.nodes[0].get_wallet_rpc('a')
+            w_total = self.nodes[0].get_wallet_rpc('Total')
+            w3.sendtoaddress(w_a.getnewaddress(), Decimal('5.10000001'))
+            w3.sendtoaddress(w_total.getnewaddress(), Decimal('6.20000002'))
+            self.generate(self.nodes[0], 1)
+            self.nodes[0].unloadwallet(wallets[2])
+            assert_getinfo_balances(
+                self.nodes[0].cli('-getinfo').send_cli(),
+                {'a': Decimal('5.10000001'), 'Total': Decimal('6.20000002')},
+            )
         else:
             self.log.info("*** Wallet not compiled; cli getwalletinfo and -getinfo wallet tests skipped")
-            self.generate(self.nodes[0], 25)  # maintain block parity with the wallet_compiled conditional branch
+            self.generate(self.nodes[0], 26)  # maintain block parity with the wallet_compiled conditional branch
 
         self.test_netinfo()
 
@@ -473,7 +547,7 @@ class TestBitcoinCli(BitcoinTestFramework):
         self.nodes[0].wait_for_cookie_credentials()  # ensure cookie file is available to avoid race condition
         blocks = self.nodes[0].cli('-rpcwait').send_cli('getblockcount')
         self.nodes[0].wait_for_rpc_connection()
-        assert_equal(blocks, BLOCKS + 25)
+        assert_equal(blocks, BLOCKS + 26)
 
         self.log.info("Test -rpcwait option waits at least -rpcwaittimeout seconds for startup")
         self.stop_node(0)  # stop the node so we time out
